@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 'use strict';
 
+var nodeProblem = require('../lib/runtime').unsupportedNodeMessage(process.version);
+if(nodeProblem) {
+  console.error(nodeProblem);
+  process.exit(1);
+}
+
 const { parseArgs } = require('util');
 const { constants } = require('os');
 const {
@@ -33,8 +39,7 @@ Password encryption:
                   replaces the old one. Files already upgraded are skipped.
 
   Files are encrypted with AES-256-GCM using a key derived from the password
-  with scrypt. AES-256 is the quantum-resistant symmetric cipher recommended
-  by NIST and NSA's CNSA 2.0.
+  with scrypt. AES-256 is the symmetric cipher in NSA's CNSA 2.0 suite.
 
 Public-key (post-quantum) encryption:
   keygen <name>   create <name>.key (your private key, protected by a
@@ -43,8 +48,8 @@ Public-key (post-quantum) encryption:
                   encrypt to several people; any of them can decrypt
   --key <key>     decrypt with your private key
 
-  Keys use X-Wing: ML-KEM-768 (NIST FIPS 203, post-quantum) combined with
-  X25519, so an attacker has to break both.
+  Keys use ML-KEM-1024 (NIST FIPS 203), the post-quantum key-establishment
+  algorithm in NSA's CNSA 2.0 suite.
 
 Options:
   --legacy        use the original edcrypt 0.1.x format (AES-256-CBC with an

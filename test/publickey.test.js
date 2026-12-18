@@ -59,23 +59,77 @@ function assertRejectsWith(promise, pattern) {
   return assert.rejects(promise, err => err instanceof EdcryptError && pattern.test(err.message));
 }
 
-describe('X-Wing (ML-KEM-768 + X25519)', () => {
-  const { vectors } = require('./fixtures/xwing-draft-10-vectors.json');
+// DER encoding of a tag and its contents (definite length).
+function der(tag, contents) {
+  const n = contents.length;
+  const length = n < 0x80 ? Buffer.from([n])
+    : n < 0x100 ? Buffer.from([0x81, n])
+    : Buffer.from([0x82, n >> 8, n & 0xff]);
+  return Buffer.concat([Buffer.from([tag]), length, contents]);
+}
 
-  for(const [i, vector] of vectors.entries()) {
-    test(`matches draft-connolly-cfrg-xwing-kem-10 test vector ${i + 1}`, async () => {
-      const xwing = await keys.loadXWing();
-      const hex = bytes => Buffer.from(bytes).toString('hex');
-      const seed = Buffer.from(vector.seed, 'hex');
+// A PKCS#8 ML-KEM-1024 private key holding the expanded decapsulation key, the form
+// the NIST decapsulation vectors give.
+function expandedPrivateKey(dk) {
+  const algorithm = der(0x30, der(0x06, Buffer.from('608648016503040403', 'hex'))); // id-alg-ml-kem-1024
+  const privateKey = der(0x04, der(0x04, dk));
+  return crypto.createPrivateKey({
+    key: der(0x30, Buffer.concat([der(0x02, Buffer.from([0])), algorithm, privateKey])),
+    format: 'der',
+    type: 'pkcs8'
+  });
+}
 
-      assert.equal(hex(xwing.keygen(seed).publicKey), vector.pk);
+describe('ML-KEM-1024', () => {
+  const vectors = require('./fixtures/ml-kem-1024-acvp-vectors.json');
+  const hex = bytes => Buffer.from(bytes).toString('hex').toUpperCase();
 
-      const { cipherText, sharedSecret } = xwing.encapsulate(Buffer.from(vector.pk, 'hex'), Buffer.from(vector.eseed, 'hex'));
-      assert.equal(hex(cipherText), vector.ct);
-      assert.equal(hex(sharedSecret), vector.ss);
-      assert.equal(hex(xwing.decapsulate(Buffer.from(vector.ct, 'hex'), seed)), vector.ss);
+  for(const vector of vectors.keyGen) {
+    test(`derives the NIST ACVP key generation vector ${vector.tcId} public key from its seed`, () => {
+      const seed = Buffer.from(vector.d + vector.z, 'hex');
+
+      assert.equal(hex(keys.publicKeyFromSeed(seed)), vector.ek);
     });
   }
+
+  for(const vector of vectors.decapsulation) {
+    test(`matches NIST ACVP decapsulation vector ${vector.tcId} (${vector.reason})`, () => {
+      const sharedSecret = keys.decapsulateWith(expandedPrivateKey(Buffer.from(vector.dk, 'hex')), Buffer.from(vector.c, 'hex'));
+
+      assert.equal(hex(sharedSecret), vector.k);
+    });
+  }
+
+  for(const vector of vectors.encapsulationKeyCheck) {
+    test(`${vector.valid ? 'accepts' : 'rejects'} NIST ACVP encapsulation key check vector ${vector.tcId} (${vector.reason})`, async () => {
+      const publicKey = Buffer.from(vector.ek, 'hex');
+      const encoded = keys.encodePublicKey(publicKey);
+
+      if(vector.valid) {
+        assert.deepEqual(keys.parsePublicKey(encoded), publicKey);
+        assert.deepEqual(await keys.readRecipient(publicKey), publicKey);
+      } else {
+        assert.throws(() => keys.parsePublicKey(encoded), /not a valid ML-KEM-1024 public key/);
+        await assertRejectsWith(keys.readRecipient(publicKey), /not a valid ML-KEM-1024 public key/);
+      }
+    });
+  }
+
+  test('shares a secret between encapsulation and decapsulation', () => {
+    const { seed, publicKey } = keys.generateKeyPair();
+    const { sharedSecret, ciphertext } = keys.encapsulateTo(publicKey);
+
+    assert.equal(seed.length, 64);
+    assert.equal(publicKey.length, keys.PUBLIC_KEY_LEN);
+    assert.equal(ciphertext.length, keys.CIPHERTEXT_LEN);
+    assert.equal(sharedSecret.length, 32);
+    assert.deepEqual(keys.decapsulateWith(keys.privateKeyObject(seed), ciphertext), sharedSecret);
+    assert.notDeepEqual(keys.decapsulateWith(keys.privateKeyObject(keys.generateKeyPair().seed), ciphertext), sharedSecret);
+  });
+
+  test('rejects public keys of the wrong length', async () => {
+    await assertRejectsWith(keys.readRecipient(Buffer.alloc(1216)), /not a valid ML-KEM-1024 public key/);
+  });
 });
 
 describe('keygen', () => {
@@ -91,7 +145,7 @@ describe('keygen', () => {
     assert.equal(keys.fingerprint(keys.parsePublicKey(pubText)), fingerprint);
 
     const seed = await keys.readPrivateKey(privateKeyFile, 'alice passphrase');
-    assert.deepEqual(await keys.publicKeyFromSeed(seed), keys.parsePublicKey(pubText));
+    assert.deepEqual(keys.publicKeyFromSeed(seed), keys.parsePublicKey(pubText));
   });
 
   test('protects the private key file', { skip: process.platform === 'win32' }, async () => {
@@ -136,7 +190,7 @@ describe('public key files', () => {
     await makeKey('alice');
     const text = fs.readFileSync(at('alice.pub'), 'utf8');
     const line = text.split('\n').find(l => l.startsWith('edcrypt-'));
-    const i = 'edcrypt-xwing:'.length + 100;
+    const i = 'edcrypt-mlkem1024:'.length + 100;
     const damaged = line.slice(0, i) + (line[i] === 'A' ? 'B' : 'A') + line.slice(i + 1);
 
     assert.throws(() => keys.parsePublicKey(damaged), /checksum mismatch/);
@@ -145,8 +199,8 @@ describe('public key files', () => {
 
   test('reject anything else', () => {
     assert.throws(() => keys.parsePublicKey('hello'), /not an edcrypt public key/);
-    assert.throws(() => keys.parsePublicKey('edcrypt-xwing:abc\nedcrypt-xwing:def'), /not an edcrypt public key/);
-    assert.throws(() => keys.parsePublicKey('edcrypt-xwing:not base64!'), /checksum mismatch/);
+    assert.throws(() => keys.parsePublicKey('edcrypt-mlkem1024:abc\nedcrypt-mlkem1024:def'), /not an edcrypt public key/);
+    assert.throws(() => keys.parsePublicKey('edcrypt-mlkem1024:not base64!'), /checksum mismatch/);
   });
 
   test('can be given as a string instead of a path', async () => {
@@ -181,6 +235,12 @@ describe('v3 format', () => {
       assert.deepEqual(fs.readFileSync(at('plain.bin')), data);
     });
   }
+
+  test('has the documented layout', () => {
+    assert.equal(v3.FIXED_LEN, 9);
+    assert.equal(v3.STANZA_LEN, 1568 + 48);
+    assert.equal(v3.MAC_LEN, 64);
+  });
 
   test('decrypts the committed v3 fixture (format stability)', async () => {
     const encrypted = copyFixture('v3-hello.txt.enc');
@@ -226,9 +286,10 @@ describe('v3 format', () => {
     const mac = n => v3.FIXED_LEN + n * v3.STANZA_LEN;
 
     const cases = [
-      ['a flipped KEM ciphertext byte (ML-KEM part)', ['alice'], b => { b[stanza + 10] ^= 1; }, /not encrypted to this key/],
-      ['a flipped KEM ciphertext byte (X25519 part)', ['alice'], b => { b[stanza + 1100] ^= 1; }, /not encrypted to this key/],
-      ['a flipped wrapped file key byte', ['alice'], b => { b[stanza + 1130] ^= 1; }, /not encrypted to this key/],
+      ['a flipped KEM ciphertext byte', ['alice'], b => { b[stanza + 10] ^= 1; }, /not encrypted to this key/],
+      ['a flipped last KEM ciphertext byte', ['alice'], b => { b[stanza + keys.CIPHERTEXT_LEN - 1] ^= 1; }, /not encrypted to this key/],
+      ['a flipped wrapped file key byte', ['alice'], b => { b[stanza + keys.CIPHERTEXT_LEN + 5] ^= 1; }, /not encrypted to this key/],
+      ['a flipped wrapped file key tag byte', ['alice'], b => { b[stanza + v3.STANZA_LEN - 1] ^= 1; }, /not encrypted to this key/],
       ['a flipped header MAC byte', ['alice'], b => { b[mac(1) + 3] ^= 1; }, /header is corrupted/],
       ["a change to another recipient's stanza", ['alice', 'bob'], b => { b[secondStanza + 5] ^= 1; }, /header is corrupted/],
       ['a removed recipient', ['alice', 'bob'], b => {

@@ -6,16 +6,19 @@ A simple file encryption and decryption CLI, with a password or with post-quantu
 public keys.
 
 - **Password:** files are encrypted with **AES-256-GCM**, using a key derived from your
-  password with **scrypt**. AES-256 is the symmetric cipher that NIST and NSA's CNSA 2.0
-  recommend for quantum resistance.
-- **Public key:** files are encrypted to one or more public keys using **X-Wing**, which
-  combines **ML-KEM-768** (NIST's post-quantum standard, FIPS 203) with X25519.
+  password with **scrypt**.
+- **Public key:** files are encrypted to one or more public keys using **ML-KEM-1024**
+  (NIST's post-quantum key-establishment standard, FIPS 203).
 
-See [Post-quantum security](#post-quantum-security) for why the two are used this way.
+AES-256, ML-KEM-1024 and SHA-512 are the algorithms NSA's
+[CNSA 2.0](#nsa-cnsa-20) suite specifies for protecting data against quantum computers.
+See [Post-quantum security](#post-quantum-security) for how they are used.
 Files encrypted by edcrypt 0.1.x can still be decrypted with `--legacy`, or converted
 with `edcrypt upgrade`.
 
-Requires Node.js 20.19 or later.
+Requires Node.js 26 or later (the current LTS release line). On an older Node.js,
+edcrypt prints an error and exits. edcrypt has no dependencies: all cryptography comes
+from Node's built-in `crypto` module (OpenSSL).
 
 # Installation
 
@@ -61,7 +64,7 @@ Create a key pair once. The private key is protected by a passphrase:
     Private key: 'alice.key'. Keep it safe and backed up; without it and its
                  passphrase, files encrypted to this key cannot be recovered.
     Public key:  'alice.pub'. Share it with anyone who should encrypt files for you.
-    Fingerprint: 618f 6fb8 9aea 01ab 0750 0918 1cff ef5f
+    Fingerprint: c283 42ea 4778 6a7d dfe7 aa6c ac36 ac90 6ec5 07ad 821a 4c85 1838 ab2f 3f31 a0cc
 
 Anyone with `alice.pub` can encrypt files that only `alice.key` can decrypt. No password
 is needed to encrypt, so this suits backups and scripts: the machine doing the
@@ -69,19 +72,22 @@ encrypting never holds anything that can decrypt.
 
     $ edcrypt e report.pdf --to alice.pub
     Encrypted 'report.pdf' -> 'report.pdf.enc' for:
-      618f 6fb8 9aea 01ab 0750 0918 1cff ef5f  alice.pub
+      c283 42ea 4778 6a7d dfe7 aa6c ac36 ac90 6ec5 07ad 821a 4c85 1838 ab2f 3f31 a0cc  alice.pub
 
     $ edcrypt d report.pdf.enc --key alice.key
     Passphrase for alice.key: ...
     Decrypted 'report.pdf.enc' -> 'report.pdf'
 
 Repeat `--to` to encrypt one file for several people; each of them can decrypt it with
-their own key. `--to` also accepts the `edcrypt-xwing:...` key line itself in place of a
+their own key. `--to` also accepts the `edcrypt-mlkem1024:...` key line itself in place of a
 file. Compare fingerprints when you receive someone's public key, to be sure it is
 theirs.
 
 `keygen` never overwrites existing files. Back up your `.key` file: losing it, or
 forgetting its passphrase, makes files encrypted to it unrecoverable.
+
+Files are encrypted, not signed: anyone with your public key can encrypt a file to you,
+so being able to decrypt a file does not tell you who made it.
 
 ## Files encrypted with edcrypt 0.1.x
 
@@ -124,11 +130,42 @@ halves the effective key length, so AES-256 keeps roughly 128-bit security. That
 NSA's CNSA 2.0 suite, built for the post-quantum transition, specifies **AES-256** for
 symmetric encryption.
 
-**Public-key mode** is where ML-KEM is needed. edcrypt uses **X-Wing**, a hybrid of
-ML-KEM-768 and X25519 (draft-connolly-cfrg-xwing-kem). An attacker has to break both: a
-quantum computer breaks X25519 but not ML-KEM, and X25519 remains a safety net should a
-flaw be found in the much newer ML-KEM. ML-KEM paired with X25519 is the same hybrid
-approach used to protect TLS in current browsers and in the `age` file encryption tool.
+**Public-key mode** is where ML-KEM is needed. edcrypt uses **ML-KEM-1024**, the
+strongest of FIPS 203's three parameter sets and the one CNSA 2.0 specifies.
+
+## NSA CNSA 2.0
+
+NSA's Commercial National Security Algorithm Suite 2.0 lists the algorithms approved for
+protecting US national security systems during and after the move to post-quantum
+cryptography. edcrypt follows it for every algorithm that encrypts or authenticates
+data:
+
+| Purpose | CNSA 2.0 | edcrypt |
+|---|---|---|
+| Symmetric encryption | AES-256 | AES-256-GCM |
+| Key establishment | ML-KEM-1024 | ML-KEM-1024 |
+| Hashing | SHA-384 or SHA-512 | SHA-512 (HMAC-SHA-512 header MACs, HKDF-SHA-512, key checksums and fingerprints) |
+| Signatures | ML-DSA-87 | not used: edcrypt does not sign files |
+
+ML-KEM-1024 is used on its own, not combined with a classical algorithm such as X25519.
+NSA's CNSA 2.0 FAQ says NSA is confident in the CNSA 2.0 algorithms on their own and
+will not require hybrid key establishment. A hybrid would keep a classical safety net in case a
+flaw is found in the much newer ML-KEM, at the cost of a non-CNSA algorithm in the file
+format; edcrypt follows NSA's choice.
+
+Two things are outside CNSA 2.0:
+
+- **Password-based key derivation.** CNSA 2.0 does not cover turning a password into a
+  key. edcrypt uses scrypt, which is memory-hard: each guess needs 256 MiB of memory,
+  which makes guessing on GPUs and custom hardware expensive. NIST's one approved
+  password-based KDF, PBKDF2 (SP 800-132), is not memory-hard and is far cheaper to
+  attack, and NIST's password guidance (SP 800-63B) recommends memory-hard functions.
+  scrypt only turns the password into key material: the file itself is encrypted and
+  authenticated with AES-256-GCM and HMAC-SHA-512.
+- **The 0.1.x format (`--legacy`)**, which is kept only so that old files can still be
+  read. Convert them with `edcrypt upgrade`.
+
+## Compared with edcrypt 0.1.x
 
 The weaknesses in edcrypt 0.1.x were classical, not quantum, and are fixed in the
 current password format:
@@ -145,14 +182,10 @@ Use a long, unique passphrase.
 
 ## Dependencies
 
-Password mode uses only Node's built-in `crypto` module. Public-key mode uses
-[`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum) for ML-KEM and
-X25519, because Node 22 has no built-in ML-KEM. It is pinned to an exact version, and is
-loaded only when a public-key command runs. Its README notes that it has not been
-independently audited, and that, as pure JavaScript, it makes no constant-time
-guarantees. Timing side channels matter mainly when an attacker can measure many
-decryptions on your machine. edcrypt's test suite checks it against the X-Wing
-specification's test vectors.
+None. edcrypt uses only Node's built-in `crypto` module, which provides ML-KEM-1024
+through OpenSSL. The test suite checks it against NIST's ACVP test vectors for ML-KEM-1024
+key generation, decapsulation (including implicit rejection of modified ciphertexts) and
+encapsulation key checks.
 
 # File formats
 
@@ -188,15 +221,15 @@ crafted header cannot exhaust memory or stall decryption.
 | 0 | 7 | magic `edcrypt` (ASCII) |
 | 7 | 1 | format version, `0x03` |
 | 8 | 1 | number of recipients *n* (1&ndash;255) |
-| 9 | 1168 &times; *n* | one stanza per recipient, as below |
-| 9 + 1168*n* | 64 | HMAC-SHA-512(*mac key*, all bytes before this field) |
-| 73 + 1168*n* | &hellip; | payload chunks |
+| 9 | 1616 &times; *n* | one stanza per recipient, as below |
+| 9 + 1616*n* | 64 | HMAC-SHA-512(*mac key*, all bytes before this field) |
+| 73 + 1616*n* | &hellip; | payload chunks |
 
 A random 32-byte *file key* is generated for each file, and each stanza wraps it for one
 recipient:
 
-    stanza      = X-Wing ciphertext (1120 bytes) || AES-256-GCM(wrap key, nonce = 0, file key) (48 bytes)
-    wrap key    = HKDF-SHA-512(X-Wing shared secret, salt = empty, info = "edcrypt v3 file key wrap", 32 bytes)
+    stanza      = ML-KEM-1024 ciphertext (1568 bytes) || AES-256-GCM(wrap key, nonce = 0, file key) (48 bytes)
+    wrap key    = HKDF-SHA-512(ML-KEM-1024 shared secret, salt = empty, info = "edcrypt v3 file key wrap", 32 bytes)
     mac key     = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 header mac", 64 bytes)
     payload key = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 payload key", 32 bytes)
 
@@ -208,12 +241,14 @@ file key.
 Keys:
 
 - **Private key file** (`.key`): a version 2 file, encrypted with the key's passphrase,
-  whose plaintext is the ASCII line `edcrypt-xwing-private-key` and a newline, followed
-  by the 32-byte X-Wing seed.
+  whose plaintext is the ASCII line `edcrypt-mlkem1024-private-key` and a newline,
+  followed by the 64-byte ML-KEM-1024 seed (*d* || *z* in FIPS 203), from which the key
+  pair is derived.
 - **Public key file** (`.pub`): text. Lines starting with `#` are comments. The key line
-  is `edcrypt-xwing:` followed by base64url of the 1216-byte X-Wing public key and the
-  first 4 bytes of its SHA-256 (a checksum against copy-and-paste damage). The
-  fingerprint is the first 16 bytes of the public key's SHA-256, in hex.
+  is `edcrypt-mlkem1024:` followed by base64url of the 1568-byte ML-KEM-1024
+  encapsulation key and the first 4 bytes of its SHA-512 (a checksum against
+  copy-and-paste damage). Keys that fail FIPS 203's encapsulation key check are
+  rejected. The fingerprint is the first 32 bytes of the public key's SHA-512, in hex.
 
 ## Payload (versions 2 and 3)
 
