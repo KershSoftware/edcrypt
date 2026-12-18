@@ -1,0 +1,2 @@
+Hello from edcrypt 0.2.0!
+This file uses the v2 format: scrypt + AES-256-GCM.

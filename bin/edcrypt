@@ -1,54 +1,126 @@
 #!/usr/bin/env node
+'use strict';
 
-const { encrypt, decrypt } = require('../lib/edcrypt');
-const { existsSync } = require('fs');
-const { createInterface } = require('readline');
+const { parseArgs } = require('util');
+const { encrypt, decrypt, checkFile, EdcryptError } = require('../lib/edcrypt');
+const { readPassword } = require('../lib/prompt');
+const { version } = require('../package.json');
 
-const MODE_OPTIONS = ['e', 'd'];
+const USAGE = `Usage: edcrypt <e|d> <file> [password] [--legacy]
 
-function execEdcrypt(mode, file, password) {
-  switch(mode) {
-    case 'e':
-      encrypt({ file, password });
-      break;
-    case 'd':
-      decrypt({ file, password });
-      break;
+  e <file>        encrypt <file> to <file>.enc
+  d <file>.enc    decrypt <file>.enc back to <file>
+
+Files are encrypted with AES-256-GCM using a key derived from the password
+with scrypt. AES-256 is the quantum-resistant symmetric cipher recommended
+by NIST and NSA's CNSA 2.0.
+
+Options:
+  --legacy        use the original edcrypt 0.1.x format (AES-256-CBC with an
+                  unsalted SHA-256 key). Needed to decrypt files made with
+                  edcrypt 0.1.x; not recommended for new files.
+  -h, --help      show this help
+  -v, --version   show the version
+
+If no password is given you are prompted for it, without echo. A password
+given on the command line can be seen by other users and saved in your shell
+history. A password starting with '-' must follow '--':
+  edcrypt e file.txt -- -my-password`;
+
+const LEGACY_WARNING =
+  'Warning: --legacy writes the old edcrypt 0.1.x format (unsalted SHA-256 key, ' +
+  'AES-256-CBC without integrity protection).\n' +
+  'Use it only for compatibility with older edcrypt versions.';
+
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+function parseCli(argv) {
+  try {
+    return parseArgs({
+      args: argv,
+      options: {
+        legacy: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'v' }
+      },
+      allowPositionals: true,
+      strict: true
+    });
+  } catch(err) {
+    return fail(`${err.message}\n\n${USAGE}`);
   }
 }
 
-// ex.
-// $ node edcrypt e file.txt pass
-const [ mode, file, password ] = process.argv.slice(2);
+async function getPassword(mode) {
+  const password = await readPassword('Password: ');
 
-if(!MODE_OPTIONS.includes(mode)) {
-  console.log(`Mode ${mode ? `'${mode}' ` : ''}invalid`);
-  console.log('Options: [e]ncrypt | [d]ecrypt');
-  process.exit(1);
-}
+  if(password && mode === 'e' && process.stdin.isTTY) {
+    const confirmation = await readPassword('Confirm password: ');
 
-if(!file) {
-  console.log('Filename required');
-  process.exit(1);
-} else if(!existsSync(file)) {
-  console.log(`Filename ${file} does not exist`);
-  process.exit(1);
-}
-
-if(!password) {
-  const readline = createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
-
-  readline.question(`Password: `, readlinePass => {
-    if(!readlinePass) {
-      process.exit(1);
+    if(confirmation !== password) {
+      fail('Passwords do not match');
     }
+  }
 
-    execEdcrypt(mode, file, readlinePass);
-    readline.close();
-  });
-} else {
-  execEdcrypt(mode, file, password);
+  return password;
 }
+
+async function main() {
+  const { values, positionals } = parseCli(process.argv.slice(2));
+
+  if(values.help) {
+    console.log(USAGE);
+    return;
+  }
+
+  if(values.version) {
+    console.log(version);
+    return;
+  }
+
+  const [mode, file, passwordArg, ...extra] = positionals;
+
+  if(mode !== 'e' && mode !== 'd') {
+    fail(`Mode ${mode ? `'${mode}' ` : ''}invalid\nOptions: [e]ncrypt | [d]ecrypt\n\n${USAGE}`);
+  }
+
+  if(!file) {
+    fail('Filename required');
+  }
+
+  if(extra.length) {
+    fail(`Unexpected argument '${extra[0]}'. Quote a password that contains spaces.`);
+  }
+
+  const legacy = Boolean(values.legacy);
+  await checkFile({ mode, file, legacy });
+
+  if(legacy && mode === 'e') {
+    console.error(LEGACY_WARNING);
+  }
+
+  const password = passwordArg || await getPassword(mode);
+  if(!password) {
+    fail('Password required');
+  }
+
+  if(mode === 'e') {
+    const output = await encrypt({ file, password, legacy });
+    console.error(`Encrypted '${file}' -> '${output}'`);
+  } else {
+    const output = await decrypt({ file, password, legacy });
+    console.error(`Decrypted '${file}' -> '${output}'`);
+
+    if(legacy) {
+      console.error(`Tip: re-encrypt it without --legacy to upgrade it to the current format.`);
+    }
+  }
+}
+
+main().catch(err => {
+  console.error(err instanceof EdcryptError ? err.message : `edcrypt: ${err.message}`);
+  process.exit(1);
+});

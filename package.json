@@ -1,7 +1,7 @@
 {
   "name": "edcrypt",
-  "version": "0.1.3",
-  "description": "Simple AES256 file encrypt/decrypt CLI",
+  "version": "0.2.0",
+  "description": "Simple password-based file encrypt/decrypt CLI (AES-256-GCM + scrypt)",
   "main": "./lib/edcrypt",
   "author": "Matt Breckon",
   "license": "MIT",
@@ -13,7 +13,10 @@
     "cli",
     "encrypt",
     "decrypt",
-    "aes256"
+    "aes256",
+    "aes-256-gcm",
+    "scrypt",
+    "post-quantum"
   ],
   "files": [
     "lib",
@@ -21,6 +24,12 @@
   ],
   "bin": {
     "edcrypt": "./bin/edcrypt"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18.3.0"
   },
   "preferGlobal": true
 }

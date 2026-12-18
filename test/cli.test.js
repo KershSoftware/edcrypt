@@ -1,0 +1,128 @@
+'use strict';
+
+const { test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const BIN = path.join(__dirname, '..', 'bin', 'edcrypt');
+const FIXTURES = path.join(__dirname, 'fixtures');
+const FIXTURE_PASSWORD = 'correct horse battery staple';
+
+let dir;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edcrypt-cli-'));
+});
+
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function edcrypt(args, input = '') {
+  return spawnSync(process.execPath, [BIN, ...args], { cwd: dir, input, encoding: 'utf8' });
+}
+
+function write(name, data) {
+  fs.writeFileSync(path.join(dir, name), data);
+}
+
+function read(name) {
+  return fs.readFileSync(path.join(dir, name), 'utf8');
+}
+
+test('encrypts and decrypts with a password argument', () => {
+  write('note.txt', 'hello');
+
+  const enc = edcrypt(['e', 'note.txt', 'pw']);
+  assert.equal(enc.status, 0, enc.stderr);
+  assert.match(enc.stderr, /Encrypted 'note.txt' -> 'note.txt.enc'/);
+
+  fs.rmSync(path.join(dir, 'note.txt'));
+  const dec = edcrypt(['d', 'note.txt.enc', 'pw']);
+  assert.equal(dec.status, 0, dec.stderr);
+  assert.equal(read('note.txt'), 'hello');
+});
+
+test('reads the password from piped stdin', () => {
+  write('note.txt', 'piped');
+
+  assert.equal(edcrypt(['e', 'note.txt'], 'from stdin\n').status, 0);
+  fs.rmSync(path.join(dir, 'note.txt'));
+
+  const wrong = edcrypt(['d', 'note.txt.enc'], 'not it\n');
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /Wrong password/);
+
+  assert.equal(edcrypt(['d', 'note.txt.enc'], 'from stdin\n').status, 0);
+  assert.equal(read('note.txt'), 'piped');
+});
+
+test('accepts a password starting with "-" after "--"', () => {
+  write('note.txt', 'dash');
+
+  assert.equal(edcrypt(['e', 'note.txt', '--', '-pw']).status, 0);
+  fs.rmSync(path.join(dir, 'note.txt'));
+  assert.equal(edcrypt(['d', 'note.txt.enc', '--', '-pw']).status, 0);
+  assert.equal(read('note.txt'), 'dash');
+});
+
+test('decrypts 0.1.x files only with --legacy', () => {
+  fs.copyFileSync(path.join(FIXTURES, 'legacy-hello.txt.enc'), path.join(dir, 'legacy-hello.txt.enc'));
+
+  const without = edcrypt(['d', 'legacy-hello.txt.enc', FIXTURE_PASSWORD]);
+  assert.equal(without.status, 1);
+  assert.match(without.stderr, /--legacy/);
+  assert.equal(fs.existsSync(path.join(dir, 'legacy-hello.txt')), false);
+
+  const withFlag = edcrypt(['d', 'legacy-hello.txt.enc', FIXTURE_PASSWORD, '--legacy']);
+  assert.equal(withFlag.status, 0, withFlag.stderr);
+  assert.equal(read('legacy-hello.txt'), fs.readFileSync(path.join(FIXTURES, 'legacy-hello.txt'), 'utf8'));
+});
+
+test('warns when encrypting with --legacy', () => {
+  write('note.txt', 'old format');
+
+  const result = edcrypt(['e', 'note.txt', 'pw', '--legacy']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Warning: --legacy/);
+});
+
+test('checks the file before asking for a password', () => {
+  const missing = edcrypt(['e', 'missing.txt']);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /not found/);
+  assert.doesNotMatch(missing.stderr, /Password/);
+});
+
+test('rejects unknown options and stray arguments without encrypting', () => {
+  write('note.txt', 'x');
+
+  const typo = edcrypt(['e', 'note.txt', 'pw', '--legasy']);
+  assert.equal(typo.status, 1);
+  assert.match(typo.stderr, /Unknown option '--legasy'/);
+
+  const extra = edcrypt(['e', 'note.txt', 'two', 'words']);
+  assert.equal(extra.status, 1);
+  assert.match(extra.stderr, /Unexpected argument 'words'/);
+
+  assert.deepEqual(fs.readdirSync(dir), ['note.txt']);
+});
+
+test('rejects an invalid mode', () => {
+  const result = edcrypt(['x', 'note.txt']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Mode 'x' invalid/);
+});
+
+test('prints help and version', () => {
+  const help = edcrypt(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--legacy/);
+
+  const version = edcrypt(['--version']);
+  assert.equal(version.status, 0);
+  assert.equal(version.stdout.trim(), require('../package.json').version);
+});

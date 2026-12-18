@@ -1,0 +1,283 @@
+'use strict';
+
+const { test, describe, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const zlib = require('zlib');
+const crypto = require('crypto');
+
+const { encrypt, decrypt, checkFile, EdcryptError } = require('../lib/edcrypt');
+const { PREAMBLE_LEN, CHUNK_LEN, TAG_LEN, MAGIC } = require('../lib/v2');
+
+const FIXTURES = path.join(__dirname, 'fixtures');
+const FIXTURE_PASSWORD = 'correct horse battery staple';
+// Cheap scrypt parameters so the suite runs quickly; the defaults are covered separately.
+const FAST_KDF = { log2N: 10, r: 8, p: 1 };
+
+let dir;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edcrypt-test-'));
+});
+
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function write(name, data) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, data);
+  return file;
+}
+
+function copyFixture(name) {
+  const file = path.join(dir, name);
+  fs.copyFileSync(path.join(FIXTURES, name), file);
+  return file;
+}
+
+function listDir() {
+  return fs.readdirSync(dir).sort();
+}
+
+async function encryptFast(file, password = 'pw') {
+  return encrypt({ file, password, kdf: FAST_KDF });
+}
+
+// Encrypts `data`, removes the plaintext, and returns the encrypted file's path.
+async function sealed(data, password = 'pw') {
+  const file = write('plain.bin', data);
+  const output = await encryptFast(file, password);
+  fs.rmSync(file);
+  return output;
+}
+
+function assertRejectsWith(promise, pattern) {
+  return assert.rejects(promise, err => err instanceof EdcryptError && pattern.test(err.message));
+}
+
+describe('v2 format', () => {
+  const sizes = [0, 1, 1000, CHUNK_LEN - 1, CHUNK_LEN, CHUNK_LEN + 1, 2 * CHUNK_LEN, 3 * CHUNK_LEN + 123];
+
+  for(const size of sizes) {
+    test(`round-trips ${size} bytes`, async () => {
+      const data = crypto.randomBytes(size);
+      const encrypted = await sealed(data);
+
+      const chunks = Math.max(1, Math.ceil(size / CHUNK_LEN));
+      assert.equal(fs.statSync(encrypted).size, PREAMBLE_LEN + size + chunks * TAG_LEN);
+
+      const output = await decrypt({ file: encrypted, password: 'pw' });
+      assert.equal(output, path.join(dir, 'plain.bin'));
+      assert.deepEqual(fs.readFileSync(output), data);
+      assert.deepEqual(listDir(), ['plain.bin', 'plain.bin.enc']);
+    });
+  }
+
+  test('uses scrypt N=2^18, r=8, p=1 by default and writes the v2 header', async () => {
+    const file = write('note.txt', 'default parameters');
+    const encrypted = await encrypt({ file, password: 'pw' });
+    const bytes = fs.readFileSync(encrypted);
+
+    assert.deepEqual(bytes.subarray(0, 7), MAGIC);
+    assert.deepEqual([...bytes.subarray(7, 11)], [2, 18, 8, 1]);
+
+    fs.rmSync(file);
+    await decrypt({ file: encrypted, password: 'pw' });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'default parameters');
+  });
+
+  test('decrypts the committed v2 fixture (format stability)', async () => {
+    const encrypted = copyFixture('v2-hello.txt.enc');
+    const output = await decrypt({ file: encrypted, password: FIXTURE_PASSWORD });
+
+    assert.deepEqual(fs.readFileSync(output), fs.readFileSync(path.join(FIXTURES, 'v2-hello.txt')));
+  });
+
+  test('salts every encryption', async () => {
+    const file = write('same.txt', 'same plaintext');
+    const first = fs.readFileSync(await encryptFast(file));
+    const second = fs.readFileSync(await encryptFast(file));
+
+    assert.notDeepEqual(first, second);
+  });
+
+  test('normalizes Unicode passwords (NFKC)', async () => {
+    const composed = 'caf\u00e9';
+    const decomposed = 'cafe\u0301';
+    const encrypted = await sealed('unicode', composed);
+
+    await decrypt({ file: encrypted, password: decomposed });
+    assert.equal(fs.readFileSync(path.join(dir, 'plain.bin'), 'utf8'), 'unicode');
+  });
+
+  test('rejects a wrong password without touching an existing file', async () => {
+    const encrypted = await sealed('secret');
+    const existing = write('plain.bin', 'keep me');
+
+    await assertRejectsWith(decrypt({ file: encrypted, password: 'wrong' }), /Wrong password/);
+    assert.equal(fs.readFileSync(existing, 'utf8'), 'keep me');
+    assert.deepEqual(listDir(), ['plain.bin', 'plain.bin.enc']);
+  });
+
+  describe('detects tampering', () => {
+    const data = crypto.randomBytes(2 * CHUNK_LEN + 500);
+    const sealedChunk = CHUNK_LEN + TAG_LEN;
+
+    const cases = {
+      'a flipped KDF parameter byte': b => { b[9] ^= 1; },
+      'a flipped salt byte': b => { b[20] ^= 1; },
+      'a flipped header MAC byte': b => { b[60] ^= 1; },
+      'a flipped ciphertext byte': b => { b[PREAMBLE_LEN + 10] ^= 1; },
+      'a flipped tag byte in the last chunk': b => { b[b.length - 1] ^= 1; }
+    };
+
+    for(const [name, mutate] of Object.entries(cases)) {
+      test(name, async () => {
+        const encrypted = await sealed(data);
+        const bytes = fs.readFileSync(encrypted);
+        mutate(bytes);
+        fs.writeFileSync(encrypted, bytes);
+
+        await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /corrupted|tampered/);
+        assert.deepEqual(listDir(), ['plain.bin.enc']);
+      });
+    }
+
+    const reshapes = {
+      'a truncated last chunk': b => b.subarray(0, b.length - 1),
+      'a dropped final chunk': b => b.subarray(0, PREAMBLE_LEN + 2 * sealedChunk),
+      'a payload cut to only the header': b => b.subarray(0, PREAMBLE_LEN),
+      'a truncated header': b => b.subarray(0, PREAMBLE_LEN - 1),
+      'appended bytes': b => Buffer.concat([b, Buffer.from([0])]),
+      'swapped chunks': b => Buffer.concat([
+        b.subarray(0, PREAMBLE_LEN),
+        b.subarray(PREAMBLE_LEN + sealedChunk, PREAMBLE_LEN + 2 * sealedChunk),
+        b.subarray(PREAMBLE_LEN, PREAMBLE_LEN + sealedChunk),
+        b.subarray(PREAMBLE_LEN + 2 * sealedChunk)
+      ])
+    };
+
+    for(const [name, reshape] of Object.entries(reshapes)) {
+      test(name, async () => {
+        const encrypted = await sealed(data);
+        fs.writeFileSync(encrypted, reshape(fs.readFileSync(encrypted)));
+
+        await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /corrupted|tampered|truncated/);
+        assert.deepEqual(listDir(), ['plain.bin.enc']);
+      });
+    }
+
+    test('an unknown format version', async () => {
+      const encrypted = await sealed(data);
+      const bytes = fs.readFileSync(encrypted);
+      bytes[7] = 3;
+      fs.writeFileSync(encrypted, bytes);
+
+      await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /version 3/);
+    });
+
+    test('excessive scrypt parameters in the header', async () => {
+      const encrypted = await sealed(data);
+      const bytes = fs.readFileSync(encrypted);
+      bytes[8] = 40; // N = 2^40
+      fs.writeFileSync(encrypted, bytes);
+
+      await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /scrypt parameters/);
+    });
+  });
+
+  test('refuses to decrypt a legacy file without --legacy', async () => {
+    const encrypted = copyFixture('legacy-hello.txt.enc');
+
+    await assertRejectsWith(decrypt({ file: encrypted, password: FIXTURE_PASSWORD }), /--legacy/);
+    await assertRejectsWith(checkFile({ mode: 'd', file: encrypted }), /--legacy/);
+    assert.deepEqual(listDir(), ['legacy-hello.txt.enc']);
+  });
+});
+
+describe('legacy format (--legacy)', () => {
+  for(const name of ['legacy-hello.txt', 'legacy-empty.txt', 'legacy-binary.bin']) {
+    test(`decrypts ${name}.enc made by edcrypt 0.1.3`, async () => {
+      const encrypted = copyFixture(`${name}.enc`);
+      const output = await decrypt({ file: encrypted, password: FIXTURE_PASSWORD, legacy: true });
+
+      assert.deepEqual(fs.readFileSync(output), fs.readFileSync(path.join(FIXTURES, name)));
+    });
+  }
+
+  test('encrypts in exactly the 0.1.x format', async () => {
+    const data = crypto.randomBytes(100000);
+    const file = write('data.bin', data);
+    const bytes = fs.readFileSync(await encrypt({ file, password: 'pässwörd', legacy: true }));
+
+    // Independent re-implementation of the 0.1.x decryption.
+    const key = crypto.createHash('sha256').update('pässwörd').digest();
+    const decipher = crypto.createDecipheriv('aes256', key, bytes.subarray(0, 16));
+    const gzipped = Buffer.concat([decipher.update(bytes.subarray(16)), decipher.final()]);
+
+    assert.deepEqual(zlib.gunzipSync(gzipped), data);
+  });
+
+  test('round-trips', async () => {
+    const file = write('note.txt', 'legacy round trip');
+    const encrypted = await encrypt({ file, password: 'pw', legacy: true });
+    fs.rmSync(file);
+
+    await decrypt({ file: encrypted, password: 'pw', legacy: true });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'legacy round trip');
+  });
+
+  test('rejects a wrong password without touching an existing file', async () => {
+    const encrypted = copyFixture('legacy-binary.bin.enc');
+    const existing = write('legacy-binary.bin', 'keep me');
+
+    await assertRejectsWith(decrypt({ file: encrypted, password: 'wrong', legacy: true }), /Wrong password/);
+    assert.equal(fs.readFileSync(existing, 'utf8'), 'keep me');
+    assert.deepEqual(listDir(), ['legacy-binary.bin', 'legacy-binary.bin.enc']);
+  });
+
+  test('refuses a v2 file', async () => {
+    const encrypted = await sealed('new format');
+
+    await assertRejectsWith(decrypt({ file: encrypted, password: 'pw', legacy: true }), /without --legacy/);
+  });
+});
+
+describe('file handling', () => {
+  test('strips only the final .enc extension', async () => {
+    const file = write('backup.encoded.txt', 'dots');
+    const encrypted = await encryptFast(file);
+    fs.rmSync(file);
+
+    assert.equal(await decrypt({ file: encrypted, password: 'pw' }), file);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'dots');
+  });
+
+  test('requires a .enc file to decrypt', async () => {
+    const file = write('plain.txt', 'x');
+
+    await assertRejectsWith(decrypt({ file, password: 'pw' }), /type '.enc'/);
+  });
+
+  test('reports missing files and directories', async () => {
+    await assertRejectsWith(encrypt({ file: path.join(dir, 'missing.txt'), password: 'pw' }), /not found/);
+    await assertRejectsWith(encrypt({ file: dir, password: 'pw' }), /not a file/);
+  });
+
+  test('requires a password', async () => {
+    const file = write('plain.txt', 'x');
+
+    await assertRejectsWith(encrypt({ file, password: '' }), /Password required/);
+    await assertRejectsWith(encrypt({ file }), /Password required/);
+  });
+
+  test('writes decrypted files readable only by the owner', { skip: process.platform === 'win32' }, async () => {
+    const encrypted = await sealed('private');
+    const output = await decrypt({ file: encrypted, password: 'pw' });
+
+    assert.equal(fs.statSync(output).mode & 0o077, 0);
+  });
+});

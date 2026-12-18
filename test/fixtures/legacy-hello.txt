@@ -1,0 +1,2 @@
+Hello from edcrypt v0.1.3!
+This file was encrypted with the original AES-256-CBC format.
