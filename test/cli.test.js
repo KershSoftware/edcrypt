@@ -155,3 +155,55 @@ test('prints help and version', () => {
   assert.equal(version.status, 0);
   assert.equal(version.stdout.trim(), require('../package.json').version);
 });
+
+test('keygen, encrypt to the public key, decrypt with the private key', () => {
+  const gen = edcrypt(['keygen', 'alice', 'alice pass']);
+  assert.equal(gen.status, 0, gen.stderr);
+  assert.match(gen.stderr, /Fingerprint: ([0-9a-f]{4} ){7}[0-9a-f]{4}/);
+  const fingerprint = gen.stderr.match(/Fingerprint: (.*)/)[1];
+
+  write('note.txt', 'post-quantum');
+  const enc = edcrypt(['e', 'note.txt', '--to', 'alice.pub']);
+  assert.equal(enc.status, 0, enc.stderr);
+  assert.match(enc.stderr, new RegExp(`${fingerprint}  alice\\.pub`));
+
+  fs.rmSync(path.join(dir, 'note.txt'));
+  const noKey = edcrypt(['d', 'note.txt.enc', 'whatever']);
+  assert.equal(noKey.status, 1);
+  assert.match(noKey.stderr, /decrypt it with --key/);
+
+  const wrong = edcrypt(['d', 'note.txt.enc', '--key', 'alice.key'], 'nope\n');
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /Wrong passphrase for 'alice.key'/);
+
+  const dec = edcrypt(['d', 'note.txt.enc', '--key', 'alice.key'], 'alice pass\n');
+  assert.equal(dec.status, 0, dec.stderr);
+  assert.equal(read('note.txt'), 'post-quantum');
+
+  const again = edcrypt(['keygen', 'alice', 'other']);
+  assert.equal(again.status, 1);
+  assert.match(again.stderr, /already exists/);
+});
+
+test('rejects mixing password and public-key options', () => {
+  write('note.txt', 'x');
+  write('alice.pub', 'not checked before the option error');
+
+  const cases = [
+    [['e', 'note.txt', 'pw', '--to', 'alice.pub'], /A password is not used with --to/],
+    [['e', 'note.txt', '--to', 'alice.pub', '--legacy'], /--legacy cannot be combined with --to/],
+    [['e', 'note.txt', '--key', 'alice.key'], /--key is for decrypting/],
+    [['d', 'note.txt.enc', '--to', 'alice.pub'], /--to is for encrypting/],
+    [['d', 'note.txt.enc', '--key', 'alice.key', '--legacy'], /--legacy cannot be combined with --key/],
+    [['keygen', 'bob', 'pw', '--legacy'], /keygen does not take --legacy/],
+    [['upgrade', 'note.txt.enc', '--key', 'alice.key'], /upgrade does not take --key/]
+  ];
+
+  for(const [args, pattern] of cases) {
+    const result = edcrypt(args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.match(result.stderr, pattern);
+  }
+
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['alice.pub', 'note.txt']);
+});

@@ -1,0 +1,2 @@
+Hello from edcrypt 0.2.0!
+This file uses the v3 format: X-Wing (ML-KEM-768 + X25519) + AES-256-GCM.

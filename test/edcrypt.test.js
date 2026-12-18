@@ -173,10 +173,10 @@ describe('v2 format', () => {
     test('an unknown format version', async () => {
       const encrypted = await sealed(data);
       const bytes = fs.readFileSync(encrypted);
-      bytes[7] = 3;
+      bytes[7] = 9;
       fs.writeFileSync(encrypted, bytes);
 
-      await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /version 3/);
+      await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /version 9; a newer edcrypt/);
     });
 
     test('excessive scrypt parameters in the header', async () => {

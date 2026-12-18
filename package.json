@@ -1,7 +1,7 @@
 {
   "name": "edcrypt",
   "version": "0.2.0",
-  "description": "Simple password-based file encrypt/decrypt CLI (AES-256-GCM + scrypt)",
+  "description": "Simple file encrypt/decrypt CLI: password (AES-256-GCM + scrypt) or post-quantum public keys (ML-KEM-768 + X25519)",
   "main": "./lib/edcrypt",
   "author": "Matt Breckon",
   "license": "MIT",
@@ -16,7 +16,9 @@
     "aes256",
     "aes-256-gcm",
     "scrypt",
-    "post-quantum"
+    "post-quantum",
+    "ml-kem",
+    "x-wing"
   ],
   "files": [
     "lib",
@@ -28,8 +30,11 @@
   "scripts": {
     "test": "node --test"
   },
+  "dependencies": {
+    "@noble/post-quantum": "0.8.0"
+  },
   "engines": {
-    "node": ">=18.3.0"
+    "node": ">=20.19.0"
   },
   "preferGlobal": true
 }

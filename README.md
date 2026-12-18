@@ -2,22 +2,28 @@
 
 # edcrypt &mdash; AES-256 Encrypt/Decrypt File CLI
 
-A simple password-based file encryption and decryption CLI.
+A simple file encryption and decryption CLI, with a password or with post-quantum
+public keys.
 
-Files are encrypted with **AES-256-GCM**, using a key derived from your password with
-**scrypt**. AES-256 is the symmetric cipher that NIST and NSA's CNSA 2.0 recommend for
-quantum resistance (see [Post-quantum security](#post-quantum-security)).
+- **Password:** files are encrypted with **AES-256-GCM**, using a key derived from your
+  password with **scrypt**. AES-256 is the symmetric cipher that NIST and NSA's CNSA 2.0
+  recommend for quantum resistance.
+- **Public key:** files are encrypted to one or more public keys using **X-Wing**, which
+  combines **ML-KEM-768** (NIST's post-quantum standard, FIPS 203) with X25519.
 
-Files encrypted by edcrypt 0.1.x can still be decrypted with `--legacy`.
+See [Post-quantum security](#post-quantum-security) for why the two are used this way.
+Files encrypted by edcrypt 0.1.x can still be decrypted with `--legacy`, or converted
+with `edcrypt upgrade`.
 
-Requires Node.js 18.3 or later. There are no dependencies; everything uses Node's
-built-in `crypto` module.
+Requires Node.js 20.19 or later.
 
 # Installation
 
     npm install edcrypt -g
 
 # Usage
+
+## With a password
 
     $ edcrypt e file_name.txt
     Password: ...
@@ -41,6 +47,38 @@ Or without installing:
 
 If decryption fails (wrong password, corrupted file), no output is written and any
 existing file with the output name is left untouched.
+
+## With a public key (post-quantum)
+
+Create a key pair once. The private key is protected by a passphrase:
+
+    $ edcrypt keygen alice
+    Passphrase: ...
+    Confirm passphrase: ...
+    Private key: 'alice.key'. Keep it safe and backed up; without it and its
+                 passphrase, files encrypted to this key cannot be recovered.
+    Public key:  'alice.pub'. Share it with anyone who should encrypt files for you.
+    Fingerprint: 618f 6fb8 9aea 01ab 0750 0918 1cff ef5f
+
+Anyone with `alice.pub` can encrypt files that only `alice.key` can decrypt. No password
+is needed to encrypt, so this suits backups and scripts: the machine doing the
+encrypting never holds anything that can decrypt.
+
+    $ edcrypt e report.pdf --to alice.pub
+    Encrypted 'report.pdf' -> 'report.pdf.enc' for:
+      618f 6fb8 9aea 01ab 0750 0918 1cff ef5f  alice.pub
+
+    $ edcrypt d report.pdf.enc --key alice.key
+    Passphrase for alice.key: ...
+    Decrypted 'report.pdf.enc' -> 'report.pdf'
+
+Repeat `--to` to encrypt one file for several people; each of them can decrypt it with
+their own key. `--to` also accepts the `edcrypt-xwing:...` key line itself in place of a
+file. Compare fingerprints when you receive someone's public key, to be sure it is
+theirs.
+
+`keygen` never overwrites existing files. Back up your `.key` file: losing it, or
+forgetting its passphrase, makes files encrypted to it unrecoverable.
 
 ## Files encrypted with edcrypt 0.1.x
 
@@ -72,18 +110,23 @@ below).
 # Post-quantum security
 
 Quantum computers threaten **public-key** cryptography (RSA, elliptic curves), which
-Shor's algorithm breaks outright. The new NIST post-quantum standards (ML-KEM / Kyber,
-ML-DSA, SLH-DSA) replace those public-key algorithms.
+Shor's algorithm breaks outright. NIST's post-quantum standards replace those algorithms.
+**ML-KEM** (FIPS 203, formerly Kyber) is the standard for establishing encryption keys.
 
-Password-based file encryption has no public-key step, so there is nothing for those
-algorithms to replace. Against symmetric ciphers, the best known quantum attack
-(Grover's algorithm) at most halves the effective key length, so AES-256 keeps
-roughly 128-bit security. That is why NSA's CNSA 2.0 suite, built for the post-quantum
-transition, specifies **AES-256** for symmetric encryption, alongside ML-KEM for key
-exchange.
+**Password mode** has no public-key step, so there is nothing for ML-KEM to replace.
+Against symmetric ciphers, the best known quantum attack (Grover's algorithm) at most
+halves the effective key length, so AES-256 keeps roughly 128-bit security. That is why
+NSA's CNSA 2.0 suite, built for the post-quantum transition, specifies **AES-256** for
+symmetric encryption.
+
+**Public-key mode** is where ML-KEM is needed. edcrypt uses **X-Wing**, a hybrid of
+ML-KEM-768 and X25519 (draft-connolly-cfrg-xwing-kem). An attacker has to break both: a
+quantum computer breaks X25519 but not ML-KEM, and X25519 remains a safety net should a
+flaw be found in the much newer ML-KEM. ML-KEM paired with X25519 is the same hybrid
+approach used to protect TLS in current browsers and in the `age` file encryption tool.
 
 The weaknesses in edcrypt 0.1.x were classical, not quantum, and are fixed in the
-current format:
+current password format:
 
 | | 0.1.x (`--legacy`) | current |
 |---|---|---|
@@ -92,12 +135,25 @@ current format:
 | Integrity | none: tampering is not detected | every 64 KiB chunk authenticated; reordering, truncation and appended data are detected |
 | Wrong password | detected by gzip failing | detected by a header MAC before anything is written |
 
-With the current format, a file's security depends on the strength of your password.
+A password-encrypted file, or a private key file, is only as strong as its password.
 Use a long, unique passphrase.
 
-# File format
+## Dependencies
+
+Password mode uses only Node's built-in `crypto` module. Public-key mode uses
+[`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum) for ML-KEM and
+X25519, because Node 22 has no built-in ML-KEM. It is pinned to an exact version, and is
+loaded only when a public-key command runs. Its README notes that it has not been
+independently audited, and that, as pure JavaScript, it makes no constant-time
+guarantees. Timing side channels matter mainly when an attacker can measure many
+decryptions on your machine. edcrypt's test suite checks it against the X-Wing
+specification's test vectors.
+
+# File formats
 
 All integers are unsigned bytes or big-endian.
+
+## Version 2: password
 
 | Offset | Size | Field |
 |---|---|---|
@@ -116,29 +172,72 @@ Key derivation:
     mac key     = HKDF-SHA-512(ikm, salt = empty, info = "edcrypt v2 header mac", 64 bytes)
     payload key = HKDF-SHA-512(ikm, salt = empty, info = "edcrypt v2 payload key", 32 bytes)
 
+When decrypting, edcrypt refuses scrypt parameters that would need more than 1 GiB of
+memory or p > 16, so a crafted header cannot exhaust memory.
+
+## Version 3: public key
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 7 | magic `edcrypt` (ASCII) |
+| 7 | 1 | format version, `0x03` |
+| 8 | 1 | number of recipients *n* (1&ndash;255) |
+| 9 | 1168 &times; *n* | one stanza per recipient, as below |
+| 9 + 1168*n* | 64 | HMAC-SHA-512(*mac key*, all bytes before this field) |
+| 73 + 1168*n* | &hellip; | payload chunks |
+
+A random 32-byte *file key* is generated for each file, and each stanza wraps it for one
+recipient:
+
+    stanza      = X-Wing ciphertext (1120 bytes) || AES-256-GCM(wrap key, nonce = 0, file key) (48 bytes)
+    wrap key    = HKDF-SHA-512(X-Wing shared secret, salt = empty, info = "edcrypt v3 file key wrap", 32 bytes)
+    mac key     = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 header mac", 64 bytes)
+    payload key = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 payload key", 32 bytes)
+
+Stanzas carry no recipient identifier. To decrypt, edcrypt tries each stanza with the
+private key until one unwraps. The header MAC then covers every stanza, so stanzas
+cannot be added, removed or altered without detection by anyone who does not hold the
+file key.
+
+Keys:
+
+- **Private key file** (`.key`): a version 2 file, encrypted with the key's passphrase,
+  whose plaintext is the ASCII line `edcrypt-xwing-private-key` and a newline, followed
+  by the 32-byte X-Wing seed.
+- **Public key file** (`.pub`): text. Lines starting with `#` are comments. The key line
+  is `edcrypt-xwing:` followed by base64url of the 1216-byte X-Wing public key and the
+  first 4 bytes of its SHA-256 (a checksum against copy-and-paste damage). The
+  fingerprint is the first 16 bytes of the public key's SHA-256, in hex.
+
+## Payload (versions 2 and 3)
+
 The payload is the plaintext split into 64 KiB chunks. The last chunk may be shorter,
 and is empty only for an empty file. Each chunk is sealed with AES-256-GCM under the
 payload key with no associated data. It is stored as ciphertext followed by a 16-byte
 tag. Chunk *i*'s 12-byte nonce is *i* as an 11-byte big-endian counter, followed by
 `0x01` for the last chunk and `0x00` otherwise (the STREAM construction).
 
-When decrypting, edcrypt refuses scrypt parameters that would need more than 1 GiB of
-memory or p > 16, so a crafted header cannot exhaust memory.
+## Version 1 (0.1.x, `--legacy`)
 
-The 0.1.x format is `IV (16 bytes) || AES-256-CBC(SHA-256(password), IV, gzip(plaintext))`.
+`IV (16 bytes) || AES-256-CBC(SHA-256(password), IV, gzip(plaintext))`
 
 # Library
 
 ```js
-const { encrypt, decrypt } = require('edcrypt');
+const { encrypt, decrypt, upgrade, keygen } = require('edcrypt');
 
-await encrypt({ file: 'notes.txt', password: 'pw' });          // -> 'notes.txt.enc'
-await decrypt({ file: 'notes.txt.enc', password: 'pw' });      // -> 'notes.txt'
+await encrypt({ file: 'notes.txt', password: 'pw' });           // -> 'notes.txt.enc'
+await decrypt({ file: 'notes.txt.enc', password: 'pw' });       // -> 'notes.txt'
 await decrypt({ file: 'old.txt.enc', password: 'pw', legacy: true });
+await upgrade({ file: 'old.txt.enc', password: 'pw' });         // -> 'upgraded' | 'current'
+
+await keygen({ name: 'alice', passphrase: 'pp' });              // alice.key, alice.pub
+await encrypt({ file: 'notes.txt', recipients: ['alice.pub'] });
+await decrypt({ file: 'notes.txt.enc', key: 'alice.key', passphrase: 'pp' });
 ```
 
-Both return a promise for the path written. Expected failures (wrong password, corrupted
-file, missing file) reject with an `EdcryptError`.
+All return promises. Expected failures (wrong password, corrupted file, missing file)
+reject with an `EdcryptError`.
 
 # Development
 
