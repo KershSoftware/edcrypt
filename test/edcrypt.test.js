@@ -8,7 +8,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const { encrypt, decrypt, checkFile, EdcryptError } = require('../lib/edcrypt');
+const { encrypt, decrypt, upgrade, checkFile, EdcryptError } = require('../lib/edcrypt');
 const { PREAMBLE_LEN, CHUNK_LEN, TAG_LEN, MAGIC } = require('../lib/v2');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
@@ -243,6 +243,82 @@ describe('legacy format (--legacy)', () => {
     const encrypted = await sealed('new format');
 
     await assertRejectsWith(decrypt({ file: encrypted, password: 'pw', legacy: true }), /without --legacy/);
+  });
+});
+
+describe('upgrade', () => {
+  for(const name of ['legacy-hello.txt', 'legacy-empty.txt', 'legacy-binary.bin']) {
+    test(`converts ${name}.enc to the current format in place`, async () => {
+      const file = copyFixture(`${name}.enc`);
+
+      assert.equal(await upgrade({ file, password: FIXTURE_PASSWORD, kdf: FAST_KDF }), 'upgraded');
+      assert.deepEqual(listDir(), [`${name}.enc`]);
+      assert.deepEqual(fs.readFileSync(file).subarray(0, 8), Buffer.from('edcrypt\x02', 'latin1'));
+
+      await decrypt({ file, password: FIXTURE_PASSWORD });
+      assert.deepEqual(fs.readFileSync(path.join(dir, name)), fs.readFileSync(path.join(FIXTURES, name)));
+    });
+  }
+
+  test('leaves a file already in the current format untouched', async () => {
+    const file = await sealed('already new');
+    const before = fs.readFileSync(file);
+
+    assert.equal(await upgrade({ file, password: 'pw' }), 'current');
+    assert.deepEqual(fs.readFileSync(file), before);
+  });
+
+  test('leaves the file untouched on a wrong password', async () => {
+    const file = copyFixture('legacy-binary.bin.enc');
+    const before = fs.readFileSync(file);
+
+    await assertRejectsWith(upgrade({ file, password: 'wrong', kdf: FAST_KDF }), /Wrong password/);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(listDir(), ['legacy-binary.bin.enc']);
+  });
+
+  test('leaves a corrupted file untouched', async () => {
+    const file = copyFixture('legacy-binary.bin.enc');
+    const corrupted = fs.readFileSync(file).subarray(0, 5000);
+    fs.writeFileSync(file, corrupted);
+
+    await assertRejectsWith(upgrade({ file, password: FIXTURE_PASSWORD, kdf: FAST_KDF }), /corrupted/);
+    assert.deepEqual(fs.readFileSync(file), corrupted);
+    assert.deepEqual(listDir(), ['legacy-binary.bin.enc']);
+  });
+
+  test('keeps the original if the new file does not verify', async () => {
+    const v2 = require('../lib/v2');
+    const realDecryptor = v2.createDecryptor;
+    // Simulate a bad write: the new file decrypts to something else.
+    v2.createDecryptor = async (...args) => {
+      const stage = await realDecryptor(...args);
+      return async function* corrupt(source) {
+        for await (const chunk of stage(source)) {
+          yield Buffer.concat([chunk, Buffer.from('!')]);
+        }
+      };
+    };
+
+    const file = copyFixture('legacy-hello.txt.enc');
+    const before = fs.readFileSync(file);
+
+    try {
+      await assertRejectsWith(upgrade({ file, password: FIXTURE_PASSWORD, kdf: FAST_KDF }), /Verification/);
+    } finally {
+      v2.createDecryptor = realDecryptor;
+    }
+
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(listDir(), ['legacy-hello.txt.enc']);
+  });
+
+  test('keeps the file permissions', { skip: process.platform === 'win32' }, async () => {
+    const file = copyFixture('legacy-hello.txt.enc');
+    fs.chmodSync(file, 0o640);
+
+    await upgrade({ file, password: FIXTURE_PASSWORD, kdf: FAST_KDF });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
   });
 });
 

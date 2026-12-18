@@ -2,14 +2,19 @@
 'use strict';
 
 const { parseArgs } = require('util');
-const { encrypt, decrypt, checkFile, EdcryptError } = require('../lib/edcrypt');
+const { encrypt, decrypt, upgrade, checkFile, EdcryptError } = require('../lib/edcrypt');
 const { readPassword } = require('../lib/prompt');
 const { version } = require('../package.json');
 
 const USAGE = `Usage: edcrypt <e|d> <file> [password] [--legacy]
+       edcrypt upgrade <file>.enc...
 
   e <file>        encrypt <file> to <file>.enc
   d <file>.enc    decrypt <file>.enc back to <file>
+  upgrade         convert files made with edcrypt 0.1.x to the current format,
+                  in place, keeping the same password. The plaintext is never
+                  written to disk, and each new file is verified before it
+                  replaces the old one. Files already upgraded are skipped.
 
 Files are encrypted with AES-256-GCM using a key derived from the password
 with scrypt. AES-256 is the quantum-resistant symmetric cipher recommended
@@ -68,6 +73,39 @@ async function getPassword(mode) {
   return password;
 }
 
+async function runUpgrade(files) {
+  if(!files.length) {
+    fail('Filename required');
+  }
+
+  for(const file of files) {
+    await checkFile({ mode: 'upgrade', file });
+  }
+
+  const password = await getPassword('upgrade');
+  if(!password) {
+    fail('Password required');
+  }
+
+  let failures = 0;
+
+  for(const file of files) {
+    try {
+      const result = await upgrade({ file, password });
+      console.error(result === 'current'
+        ? `'${file}' is already in the current format`
+        : `Upgraded '${file}'`);
+    } catch(err) {
+      failures++;
+      console.error(`'${file}': ${err.message}`);
+    }
+  }
+
+  if(failures) {
+    fail(`${failures} of ${files.length} file(s) could not be upgraded and were left unchanged`);
+  }
+}
+
 async function main() {
   const { values, positionals } = parseCli(process.argv.slice(2));
 
@@ -83,8 +121,16 @@ async function main() {
 
   const [mode, file, passwordArg, ...extra] = positionals;
 
+  if(mode === 'upgrade') {
+    if(values.legacy) {
+      fail('upgrade does not take --legacy');
+    }
+
+    return runUpgrade(positionals.slice(1));
+  }
+
   if(mode !== 'e' && mode !== 'd') {
-    fail(`Mode ${mode ? `'${mode}' ` : ''}invalid\nOptions: [e]ncrypt | [d]ecrypt\n\n${USAGE}`);
+    fail(`Mode ${mode ? `'${mode}' ` : ''}invalid\nOptions: [e]ncrypt | [d]ecrypt | upgrade\n\n${USAGE}`);
   }
 
   if(!file) {
@@ -115,7 +161,7 @@ async function main() {
     console.error(`Decrypted '${file}' -> '${output}'`);
 
     if(legacy) {
-      console.error(`Tip: re-encrypt it without --legacy to upgrade it to the current format.`);
+      console.error(`Tip: 'edcrypt upgrade ${file}' converts it to the current format in place.`);
     }
   }
 }

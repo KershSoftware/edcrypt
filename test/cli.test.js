@@ -82,6 +82,35 @@ test('decrypts 0.1.x files only with --legacy', () => {
   assert.equal(read('legacy-hello.txt'), fs.readFileSync(path.join(FIXTURES, 'legacy-hello.txt'), 'utf8'));
 });
 
+test('upgrades a batch of files, reporting each one', () => {
+  for(const name of ['legacy-hello.txt.enc', 'legacy-empty.txt.enc']) {
+    fs.copyFileSync(path.join(FIXTURES, name), path.join(dir, name));
+  }
+  write('garbage.enc', 'not an edcrypt file at all');
+
+  const result = edcrypt(['upgrade', 'legacy-hello.txt.enc', 'garbage.enc', 'legacy-empty.txt.enc'], `${FIXTURE_PASSWORD}\n`);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Upgraded 'legacy-hello.txt.enc'/);
+  assert.match(result.stderr, /'garbage.enc': Wrong password or the file is corrupted/);
+  assert.match(result.stderr, /Upgraded 'legacy-empty.txt.enc'/);
+  assert.match(result.stderr, /1 of 3 file\(s\) could not be upgraded/);
+  assert.equal(read('garbage.enc'), 'not an edcrypt file at all');
+
+  const again = edcrypt(['upgrade', 'legacy-hello.txt.enc'], `${FIXTURE_PASSWORD}\n`);
+  assert.equal(again.status, 0);
+  assert.match(again.stderr, /already in the current format/);
+
+  const dec = edcrypt(['d', 'legacy-hello.txt.enc', FIXTURE_PASSWORD]);
+  assert.equal(dec.status, 0, dec.stderr);
+  assert.equal(read('legacy-hello.txt'), fs.readFileSync(path.join(FIXTURES, 'legacy-hello.txt'), 'utf8'));
+});
+
+test('upgrade checks every file before asking for a password', () => {
+  const result = edcrypt(['upgrade', 'missing.enc']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /not found/);
+});
+
 test('warns when encrypting with --legacy', () => {
   write('note.txt', 'old format');
 

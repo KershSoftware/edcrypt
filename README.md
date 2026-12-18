@@ -44,13 +44,24 @@ existing file with the output name is left untouched.
 
 ## Files encrypted with edcrypt 0.1.x
 
-Earlier versions used a different, weaker format. Decrypt those files with `--legacy`:
+Earlier versions used a different, weaker format. To convert those files to the current
+format in place, keeping the same password:
+
+    $ edcrypt upgrade old_file.txt.enc another.pdf.enc
+    Password: ...
+    Upgraded 'old_file.txt.enc'
+    Upgraded 'another.pdf.enc'
+
+`upgrade` takes any number of files and asks for the password once. The plaintext is
+never written to disk. Each new file is decrypted again and compared with the old
+contents before it replaces the old file. Files that fail (for example, because they
+use a different password) are reported and left unchanged. Files that are already in
+the current format are skipped. The old format was gzip-compressed and the new one is
+not, so compressible files grow when upgraded.
+
+To decrypt an old file without converting it, use `--legacy`:
 
     $ edcrypt d old_file.txt.enc --legacy
-
-Then re-encrypt without `--legacy` to upgrade them to the current format:
-
-    $ edcrypt e old_file.txt
 
 Without the flag, edcrypt tells you when a file looks like it needs `--legacy`.
 
