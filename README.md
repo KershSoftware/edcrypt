@@ -45,8 +45,11 @@ Or without installing:
 
     $ npx edcrypt e file_name.txt
 
-If decryption fails (wrong password, corrupted file), no output is written and any
-existing file with the output name is left untouched.
+Output is written to a hidden temporary file (`.edcrypt-*.tmp`) and moved into place
+only once it is complete. If decryption fails (wrong password, corrupted file) or is
+interrupted with Ctrl+C, no output is written and any existing file with the output
+name is left untouched. Only a crash or power loss mid-way can leave the temporary file
+behind; for a decryption, it holds part of the plaintext.
 
 ## With a public key (post-quantum)
 
@@ -94,7 +97,9 @@ format in place, keeping the same password:
 never written to disk. Each new file is decrypted again and compared with the old
 contents before it replaces the old file. Files that fail (for example, because they
 use a different password) are reported and left unchanged. Files that are already in
-the current format are skipped. The old format was gzip-compressed and the new one is
+the current format are skipped. A symlink is followed and the file it points to is
+upgraded. A file with several hard links is refused, because only one name would get
+the new format. The old format was gzip-compressed and the new one is
 not, so compressible files grow when upgraded.
 
 To decrypt an old file without converting it, use `--legacy`:
@@ -172,8 +177,9 @@ Key derivation:
     mac key     = HKDF-SHA-512(ikm, salt = empty, info = "edcrypt v2 header mac", 64 bytes)
     payload key = HKDF-SHA-512(ikm, salt = empty, info = "edcrypt v2 payload key", 32 bytes)
 
-When decrypting, edcrypt refuses scrypt parameters that would need more than 1 GiB of
-memory or p > 16, so a crafted header cannot exhaust memory.
+When decrypting, edcrypt refuses scrypt parameters whose total work N &times; r &times; p is
+more than 4 times the default (2<sup>23</sup>, which is 1 GiB of memory at p = 1), so a
+crafted header cannot exhaust memory or stall decryption.
 
 ## Version 3: public key
 

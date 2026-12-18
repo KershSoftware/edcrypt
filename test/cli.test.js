@@ -180,6 +180,13 @@ test('keygen, encrypt to the public key, decrypt with the private key', () => {
   assert.equal(dec.status, 0, dec.stderr);
   assert.equal(read('note.txt'), 'post-quantum');
 
+  write('edcrypt-backup.pub', fs.readFileSync(path.join(dir, 'alice.pub')));
+  write('other.txt', 'listed once');
+  const listed = edcrypt(['e', 'other.txt', '--to', 'alice.pub', '--to', 'edcrypt-backup.pub']);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.equal(listed.stderr.split(fingerprint).length - 1, 1, 'a key given twice is listed once');
+  assert.match(listed.stderr, new RegExp(`${fingerprint}  alice\\.pub`));
+
   const again = edcrypt(['keygen', 'alice', 'other']);
   assert.equal(again.status, 1);
   assert.match(again.stderr, /already exists/);

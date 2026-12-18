@@ -2,13 +2,15 @@
 'use strict';
 
 const { parseArgs } = require('util');
+const { constants } = require('os');
 const {
   encrypt,
   decrypt,
   upgrade,
   keygen,
-  recipientFingerprint,
+  loadRecipients,
   checkFile,
+  removeTempFilesSync,
   EdcryptError
 } = require('../lib/edcrypt');
 const { readPassword } = require('../lib/prompt');
@@ -185,14 +187,15 @@ async function runEncrypt(file, passwordArg, values) {
     }
   }
 
-  await checkFile({ mode: 'e', file, recipients });
+  await checkFile({ mode: 'e', file });
 
   if(recipients.length) {
-    const output = await encrypt({ file, recipients });
+    const loaded = await loadRecipients(recipients);
+    const output = await encrypt({ file, recipients: loaded.map(recipient => recipient.publicKey) });
     console.error(`Encrypted '${file}' -> '${output}' for:`);
 
-    for(const recipient of recipients) {
-      console.error(`  ${await recipientFingerprint(recipient)}  ${recipient.startsWith('edcrypt-') ? '(key)' : recipient}`);
+    for(const { fingerprint, source } of loaded) {
+      console.error(`  ${fingerprint}  ${source === null ? '(public key given on the command line)' : source}`);
     }
 
     return;
@@ -287,6 +290,16 @@ async function main() {
   }
 
   return mode === 'e' ? runEncrypt(file, secretArg, values) : runDecrypt(file, secretArg, values);
+}
+
+// On Ctrl+C or termination, remove any partly written output (a decryption in progress
+// holds part of the plaintext) before exiting.
+for(const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, () => {
+    removeTempFilesSync();
+    console.error(`\nInterrupted; the partly written file was removed`);
+    process.exit(128 + constants.signals[signal]);
+  });
 }
 
 main().catch(err => {

@@ -8,7 +8,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const { encrypt, decrypt, upgrade, checkFile, EdcryptError } = require('../lib/edcrypt');
+const { encrypt, decrypt, upgrade, checkFile, removeTempFilesSync, EdcryptError } = require('../lib/edcrypt');
 const { PREAMBLE_LEN, CHUNK_LEN, TAG_LEN, MAGIC } = require('../lib/v2');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
@@ -179,14 +179,24 @@ describe('v2 format', () => {
       await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /version 9; a newer edcrypt/);
     });
 
-    test('excessive scrypt parameters in the header', async () => {
-      const encrypted = await sealed(data);
-      const bytes = fs.readFileSync(encrypted);
-      bytes[8] = 40; // N = 2^40
-      fs.writeFileSync(encrypted, bytes);
+    const badParams = {
+      'N = 2^40': [40, 8, 1],
+      '64 times the default work (N = 2^20, r = 8, p = 16)': [20, 8, 16],
+      'N too large for r = 1 (rejected by scrypt itself)': [16, 1, 1]
+    };
 
-      await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /scrypt parameters/);
-    });
+    for(const [name, params] of Object.entries(badParams)) {
+      test(`scrypt parameters in the header: ${name}`, async () => {
+        const encrypted = await sealed(data);
+        const bytes = fs.readFileSync(encrypted);
+        bytes.set(params, 8);
+        fs.writeFileSync(encrypted, bytes);
+
+        const started = Date.now();
+        await assertRejectsWith(decrypt({ file: encrypted, password: 'pw' }), /scrypt parameters/);
+        assert.ok(Date.now() - started < 1000, 'rejected before running scrypt');
+      });
+    }
   });
 
   test('refuses to decrypt a legacy file without --legacy', async () => {
@@ -313,6 +323,27 @@ describe('upgrade', () => {
     assert.deepEqual(listDir(), ['legacy-hello.txt.enc']);
   });
 
+  test('upgrades the file a symlink points to, keeping the link', { skip: process.platform === 'win32' }, async () => {
+    const real = copyFixture('legacy-hello.txt.enc');
+    fs.mkdirSync(path.join(dir, 'links'));
+    const link = path.join(dir, 'links', 'legacy-hello.txt.enc');
+    fs.symlinkSync(real, link);
+
+    assert.equal(await upgrade({ file: link, password: FIXTURE_PASSWORD, kdf: FAST_KDF }), 'upgraded');
+    assert.ok(fs.lstatSync(link).isSymbolicLink());
+    assert.deepEqual(fs.readFileSync(real).subarray(0, 7), MAGIC);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'links')), ['legacy-hello.txt.enc']);
+  });
+
+  test('refuses a file with other hard links', async () => {
+    const file = copyFixture('legacy-hello.txt.enc');
+    fs.linkSync(file, path.join(dir, 'other-name.enc'));
+    const before = fs.readFileSync(file);
+
+    await assertRejectsWith(upgrade({ file, password: FIXTURE_PASSWORD, kdf: FAST_KDF }), /hard links/);
+    assert.deepEqual(fs.readFileSync(file), before);
+  });
+
   test('keeps the file permissions', { skip: process.platform === 'win32' }, async () => {
     const file = copyFixture('legacy-hello.txt.enc');
     fs.chmodSync(file, 0o640);
@@ -330,6 +361,34 @@ describe('file handling', () => {
 
     assert.equal(await decrypt({ file: encrypted, password: 'pw' }), file);
     assert.equal(fs.readFileSync(file, 'utf8'), 'dots');
+  });
+
+  test('handles file names close to the 255-byte limit', async () => {
+    const name = `${'n'.repeat(240)}.txt`;
+    const file = write(name, 'long name');
+    const encrypted = await encryptFast(file);
+    fs.rmSync(file);
+
+    await decrypt({ file: encrypted, password: 'pw' });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'long name');
+  });
+
+  test('removeTempFilesSync removes the partial output of a decryption in progress', async () => {
+    const encrypted = await sealed(crypto.randomBytes(48 * 1024 * 1024));
+    const pending = decrypt({ file: encrypted, password: 'pw' });
+    const failed = pending.then(() => false, () => true);
+
+    let temp;
+    const deadline = Date.now() + 10000;
+    while(!(temp = fs.readdirSync(dir).find(name => name.endsWith('.tmp'))) && Date.now() < deadline) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.ok(temp, 'saw the temporary file while decrypting');
+
+    removeTempFilesSync();
+    assert.equal(fs.existsSync(path.join(dir, temp)), false);
+    assert.equal(await failed, true, 'the decryption fails instead of completing');
+    assert.deepEqual(listDir(), ['plain.bin.enc']);
   });
 
   test('requires a .enc file to decrypt', async () => {
