@@ -16,8 +16,8 @@ See [Post-quantum security](#post-quantum-security) for how they are used.
 Files encrypted by edcrypt 0.1.x can still be decrypted with `--legacy`, or converted
 with `edcrypt upgrade`.
 
-Requires Node.js 26 or later (the current LTS release line). On an older Node.js,
-edcrypt prints an error and exits. edcrypt has no dependencies: all cryptography comes
+Requires Node.js 24.22 or later. On an older Node.js, edcrypt prints an error and
+exits. edcrypt has no dependencies: all cryptography comes
 from Node's built-in `crypto` module (OpenSSL).
 
 # Installation
