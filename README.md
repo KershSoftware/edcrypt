@@ -1,4 +1,5 @@
-[![license](https://img.shields.io/npm/l/edcrypt)](https://github.com/Kersheh/edcrypt/blob/master/LICENSE)
+[![npm](https://img.shields.io/npm/v/edcrypt)](https://www.npmjs.com/package/edcrypt)
+[![license](https://img.shields.io/npm/l/edcrypt)](https://github.com/KershSoftware/edcrypt/blob/master/LICENSE)
 
 # edcrypt &mdash; AES-256 Encrypt/Decrypt File CLI
 
@@ -15,7 +16,8 @@ AES-256, ML-KEM-1024 and SHA-512 are the algorithms NSA's
 [CNSA 2.0](#nsa-cnsa-20) suite specifies for protecting data against quantum computers.
 See [Post-quantum security](#post-quantum-security) for how they are used.
 Files encrypted by edcrypt 0.1.x can still be decrypted with `--legacy`, or converted
-with `edcrypt upgrade`.
+with `edcrypt upgrade`. See [Upgrading from edcrypt 0.1.x](#upgrading-from-edcrypt-01x)
+and the [changelog](CHANGELOG.md).
 
 Requires Node.js 24.22 or later. On an older Node.js, edcrypt prints an error and
 exits. edcrypt has no dependencies: all cryptography comes
@@ -99,9 +101,9 @@ encrypting never holds anything that can decrypt.
     Decrypted 'report.pdf.enc' -> 'report.pdf'
 
 Repeat `--to` to encrypt one file for several people; each of them can decrypt it with
-their own key. `--to` also accepts the `edcrypt-mlkem1024-p384:...` key line itself in place of a
-file. Compare fingerprints when you receive someone's public key, to be sure it is
-theirs.
+their own key. `--to` also accepts the `edcrypt-mlkem1024-p384:...` key line itself in
+place of a file. Compare fingerprints when you receive someone's public key, to be sure
+it is theirs.
 
 `keygen` never overwrites existing files. Back up your `.key` file: losing it, or
 forgetting its passphrase, makes files encrypted to it unrecoverable.
@@ -109,10 +111,28 @@ forgetting its passphrase, makes files encrypted to it unrecoverable.
 Files are encrypted, not signed: anyone with your public key can encrypt a file to you,
 so being able to decrypt a file does not tell you who made it.
 
-## Files encrypted with edcrypt 0.1.x
+## Upgrading from edcrypt 0.1.x
 
-Earlier versions used a different, weaker format. To convert those files to the current
-format in place, keeping the same password:
+### The command line
+
+edcrypt 1.0 changes the command line:
+
+- Passwords are no longer given as an argument (`edcrypt e file.txt password`): edcrypt
+  always asks for them. Piped input is read as the password only with
+  `--password-stdin`.
+- Existing files are not replaced unless you add `--force`.
+- Several files can be given at once, and there are new commands and options: `info`,
+  `upgrade`, `keygen`, `--to`, `--key`, `-o`, `--json`.
+- A bad command line exits with status 2, and other failures have their own statuses
+  (see [JSON and exit status](#for-agents-and-scripts-json-and-exit-status)).
+- Node.js 24.22 or later is required.
+
+To keep the old command line, install the old version: `npm install -g edcrypt@0.1`.
+
+### Your encrypted files
+
+Files encrypted by 0.1.x are in a different, weaker format. To convert them to the
+current format in place, keeping the same password:
 
     $ edcrypt upgrade old_file.txt.enc another.pdf.enc
     Password: ...
@@ -125,8 +145,8 @@ contents before it replaces the old file. Files that fail (for example, because 
 use a different password) are reported and left unchanged. Files that are already in
 the current format are skipped. A symlink is followed and the file it points to is
 upgraded. A file with several hard links is refused, because only one name would get
-the new format. The old format was gzip-compressed and the new one is
-not, so compressible files grow when upgraded.
+the new format. The old format was gzip-compressed and the new one is not, so
+compressible files grow when upgraded.
 
 To decrypt an old file without converting it, use `--legacy`:
 
@@ -302,7 +322,7 @@ decrypts a committed file using only the format description below.
 
 All integers are unsigned bytes or big-endian.
 
-## Version 2: password
+## Format version 2: password
 
 | Offset | Size | Field |
 |---|---|---|
@@ -325,7 +345,7 @@ When decrypting, edcrypt refuses scrypt parameters whose total work N &times; r 
 more than 4 times the default (2<sup>23</sup>, which is 1 GiB of memory at p = 1), so a
 crafted header cannot exhaust memory or stall decryption.
 
-## Version 3: public key
+## Format version 3: public key
 
 | Offset | Size | Field |
 |---|---|---|
@@ -366,11 +386,11 @@ file key.
 
 Keys:
 
-- **Private key file** (`.key`): a version 2 file, encrypted with the key's passphrase,
-  whose plaintext is the ASCII line `edcrypt-mlkem1024-p384-private-key` and a newline,
-  followed by the 112-byte private key: the 64-byte ML-KEM-1024 seed (*d* || *z* in
-  FIPS 203), from which the ML-KEM key pair is derived, then the 48-byte P-384 private
-  key (big-endian).
+- **Private key file** (`.key`): a format version 2 file, encrypted with the key's
+  passphrase, whose plaintext is the ASCII line `edcrypt-mlkem1024-p384-private-key` and
+  a newline, followed by the 112-byte private key: the 64-byte ML-KEM-1024 seed (*d* ||
+  *z* in FIPS 203), from which the ML-KEM key pair is derived, then the 48-byte P-384
+  private key (big-endian).
 - **Public key** (1665 bytes): the 1568-byte ML-KEM-1024 encapsulation key, then the
   97-byte P-384 public key.
 - **Public key file** (`.pub`): text. Lines starting with `#` are comments. The key line
@@ -379,7 +399,7 @@ Keys:
   203's encapsulation key check, or whose point is not on P-384, are rejected. The
   fingerprint is the first 32 bytes of the public key's SHA-512, in hex.
 
-## Payload (versions 2 and 3)
+## Payload (format versions 2 and 3)
 
 The payload is the plaintext split into 64 KiB chunks. The last chunk may be shorter,
 and is empty only for an empty file. Each chunk is sealed with AES-256-GCM under the
@@ -387,7 +407,7 @@ payload key with no associated data. It is stored as ciphertext followed by a 16
 tag. Chunk *i*'s 12-byte nonce is *i* as an 11-byte big-endian counter, followed by
 `0x01` for the last chunk and `0x00` otherwise (the STREAM construction).
 
-## Version 1 (0.1.x, `--legacy`)
+## Format version 1 (edcrypt 0.1.x, `--legacy`)
 
 `IV (16 bytes) || AES-256-CBC(SHA-256(password), IV, gzip(plaintext))`
 
@@ -418,4 +438,12 @@ Expected failures (wrong password, corrupted file, missing file) reject with an
 
 # Development
 
+Needs Node.js 24.22 or later and nothing else:
+
     npm test
+
+The tests never show a password dialog: the command-line tests set `EDCRYPT_NO_DIALOG`
+and answer the password prompts with a stand-in `EDCRYPT_ASKPASS` program. If PowerShell
+is installed, they also check that the Windows dialog script parses.
+
+See the [changelog](CHANGELOG.md) for what changed in each version.

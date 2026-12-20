@@ -1,13 +1,17 @@
 {
   "name": "edcrypt",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Simple file encrypt/decrypt CLI: password (AES-256-GCM + scrypt) or post-quantum public keys (ML-KEM-1024 + P-384), following NSA CNSA 2.0",
   "main": "./lib/edcrypt",
   "author": "Matt Breckon",
   "license": "MIT",
+  "homepage": "https://github.com/KershSoftware/edcrypt#readme",
+  "bugs": {
+    "url": "https://github.com/KershSoftware/edcrypt/issues"
+  },
   "repository": {
     "type": "git",
-    "url": "git://github.com/Kersheh/edcrypt.git"
+    "url": "git+https://github.com/KershSoftware/edcrypt.git"
   },
   "keywords": [
     "cli",
@@ -25,7 +29,8 @@
   "files": [
     "lib",
     "bin",
-    "skills"
+    "skills",
+    "CHANGELOG.md"
   ],
   "bin": {
     "edcrypt": "./bin/edcrypt"
