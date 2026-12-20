@@ -38,16 +38,34 @@ from Node's built-in `crypto` module (OpenSSL).
     Password: ...
     Decrypted 'file_name.txt.enc' -> 'file_name.txt'
 
-The password is not echoed. You can also pass it as an argument or pipe it on stdin,
-but a password on the command line can be seen by other users and saved in your shell
-history:
+The password is not echoed. Passwords are never given on the command line, where other
+users could see them and your shell history would keep them. edcrypt asks for them: on
+the terminal, or, with no terminal, in a password dialog (see
+[AI agents and other programs](#ai-agents-and-other-programs)).
 
-    $ edcrypt e file_name.txt password
-    $ echo password | edcrypt d file_name.txt.enc
+For a script that takes the password from a secrets manager, `--password-stdin` reads it
+from the first line of stdin:
+
+    $ pass show backups | edcrypt d backup.tar.enc --password-stdin
 
 Or without installing:
 
     $ npx edcrypt e file_name.txt
+
+## Several files, other output names, and checking a file
+
+    $ edcrypt e *.pdf                          # one password for all of them
+    $ edcrypt d report.pdf.enc -o ~/Desktop/report.pdf
+    $ edcrypt info report.pdf.enc
+    'report.pdf.enc': encrypted with a password (scrypt N=2^18, r=8, p=1); decrypt: edcrypt d report.pdf.enc
+
+`info` tells you how a file was encrypted, and so how to decrypt it, without a password.
+
+edcrypt never replaces an existing file unless you add `--force`. Before it asks for a
+password, it checks every file, so you are never asked for a password for a command that
+cannot work. With several files, a file that fails (for example, one with a different
+password) is reported and the others are still processed. `-o` (`--output`) works with
+one file at a time, and is needed to decrypt a file whose name does not end in `.enc`.
 
 Output is written to a hidden temporary file (`.edcrypt-*.tmp`) and moved into place
 only once it is complete. If decryption fails (wrong password, corrupted file) or is
@@ -72,8 +90,9 @@ is needed to encrypt, so this suits backups and scripts: the machine doing the
 encrypting never holds anything that can decrypt.
 
     $ edcrypt e report.pdf --to alice.pub
-    Encrypted 'report.pdf' -> 'report.pdf.enc' for:
+    Encrypting to:
       c283 42ea 4778 6a7d dfe7 aa6c ac36 ac90 6ec5 07ad 821a 4c85 1838 ab2f 3f31 a0cc  alice.pub
+    Encrypted 'report.pdf' -> 'report.pdf.enc'
 
     $ edcrypt d report.pdf.enc --key alice.key
     Passphrase for alice.key: ...
@@ -118,6 +137,85 @@ Without the flag, edcrypt tells you when a file looks like it needs `--legacy`.
 `--legacy` also works with `e` to write the old format, for example for a machine that
 only has edcrypt 0.1.x installed. It prints a warning, because that format is weak (see
 below).
+
+## AI agents and other programs
+
+edcrypt is made to be run by AI coding agents and scripts, without the password ever
+passing through them. When edcrypt has no terminal to ask on, it shows a password dialog
+on your screen that says what is being done and lists the files, with full paths:
+
+> A program on this computer (such as an AI agent) is using edcrypt to decrypt:
+>
+> /Users/you/Documents/taxes-2025.pdf.enc
+> &nbsp;&nbsp;&nbsp;&nbsp;→ /Users/you/Documents/taxes-2025.pdf
+>
+> Enter the password only if you started or approved this.
+
+You type the password into the dialog, and it goes straight to edcrypt. The agent sees
+only the result, so the password never appears in its context, its logs, or a chat
+transcript. If you did not expect the dialog, click Cancel. The dialog closes after 5
+minutes without an answer.
+
+- **macOS:** the system dialog (`osascript`), built in.
+- **Linux and other Unix desktops:** `zenity` or `kdialog`, if one is installed and a
+  display is available.
+- **Windows, or no display (for example over SSH):** no dialog. edcrypt exits with status 3
+  and prints the command for you to run in your own terminal.
+
+Encrypting with `--to` needs no password, so an agent can do it without asking you.
+
+### What this protects, and what it cannot
+
+The dialog keeps the password out of the agent's hands and makes you approve each use.
+It cannot protect against an agent, or anything else, that runs with your full
+permissions and sets out to attack you: such a program could, for example, show a fake
+dialog of its own. Only type a password into a dialog you expected, for files you meant
+to open. Decrypted files are written readable by you only (mode 600), and edcrypt does
+not print their contents.
+
+### For agents and scripts: JSON and exit status
+
+With `--json`, edcrypt prints one JSON object on stdout and nothing on stderr:
+
+    $ edcrypt d a.txt.enc b.txt.enc --json
+    {"ok":false,"command":"decrypt","method":"password","results":[
+      {"file":"a.txt.enc","ok":false,"error":{"code":"WRONG_PASSWORD","message":"Wrong password (or the file header is corrupted)"}},
+      {"file":"b.txt.enc","ok":true,"output":"b.txt"}]}
+
+(shown here on several lines). A failure before any file is processed, such as a bad
+command line, gives `{"ok":false,"command":...,"error":{"code":...,"message":...}}`.
+
+| Exit status | Meaning | Error codes |
+|---|---|---|
+| 0 | success | |
+| 1 | failure | `OUTPUT_EXISTS`, `NOT_FOUND`, `NOT_A_FILE`, `WRONG_METHOD` (needs `--key`, `--legacy`, or neither), `PASSWORD_MISMATCH`, `PASSWORD_REQUIRED`, `CORRUPTED`, `UNSUPPORTED_VERSION`, `INVALID_KEY`, `HARD_LINKED`, `VERIFY_FAILED`, `TOO_LARGE`, `KDF_FAILED`, `ERROR` |
+| 2 | bad command line | `USAGE` |
+| 3 | no person could be asked for the password | `NO_HUMAN` |
+| 4 | the person cancelled, or did not answer in time | `CANCELLED` |
+| 5 | wrong password, passphrase or key | `WRONG_PASSWORD`, `WRONG_KEY` |
+
+With several files, the exit status is that of the first file that failed.
+
+### Settings
+
+- `EDCRYPT_ASKPASS=<program>`: ask with this program instead of the built-in dialog, as
+  with `SSH_ASKPASS`. It is run with the message as its only argument, prints the
+  password on stdout and exits 0, or exits non-zero if the person cancels. Use it on
+  Windows, or to use your own password prompt.
+- `EDCRYPT_NO_DIALOG=1`: never show a dialog; without a terminal, exit with status 3.
+
+### Agent skill
+
+[`skills/edcrypt/SKILL.md`](skills/edcrypt/SKILL.md) teaches an agent to use edcrypt
+safely: `--json`, `info` first, `--to` when there is a public key, never handling
+passwords, never `--force` unless asked, and what to do for each exit status. For Claude
+Code, copy the folder into your skills:
+
+    $ mkdir -p ~/.claude/skills
+    $ cp -r "$(npm root -g)/edcrypt/skills/edcrypt" ~/.claude/skills/
+
+(or `cp -r skills/edcrypt ~/.claude/skills/` from a clone of this repository). Other
+agents that support skills (`SKILL.md`) can use the same folder.
 
 # Post-quantum security
 
@@ -294,20 +392,27 @@ tag. Chunk *i*'s 12-byte nonce is *i* as an 11-byte big-endian counter, followed
 # Library
 
 ```js
-const { encrypt, decrypt, upgrade, keygen } = require('edcrypt');
+const { encrypt, decrypt, upgrade, keygen, inspect, readPrivateKey } = require('edcrypt');
 
 await encrypt({ file: 'notes.txt', password: 'pw' });           // -> 'notes.txt.enc'
 await decrypt({ file: 'notes.txt.enc', password: 'pw' });       // -> 'notes.txt'
+await decrypt({ file: 'notes.txt.enc', password: 'pw', output: 'copy.txt', force: true });
 await decrypt({ file: 'old.txt.enc', password: 'pw', legacy: true });
 await upgrade({ file: 'old.txt.enc', password: 'pw' });         // -> 'upgraded' | 'current'
+await inspect('notes.txt.enc');                                 // -> { format: 'password', ... }
 
 await keygen({ name: 'alice', passphrase: 'pp' });              // alice.key, alice.pub
 await encrypt({ file: 'notes.txt', recipients: ['alice.pub'] });
 await decrypt({ file: 'notes.txt.enc', key: 'alice.key', passphrase: 'pp' });
+
+// To decrypt several files, read the private key once:
+const privateKey = await readPrivateKey('alice.key', 'pp');
+await decrypt({ file: 'notes.txt.enc', privateKey, force: true });
 ```
 
-All return promises. Expected failures (wrong password, corrupted file, missing file)
-reject with an `EdcryptError`.
+All return promises. An existing output file is replaced only with `force: true`.
+Expected failures (wrong password, corrupted file, missing file) reject with an
+`EdcryptError`, whose `code` is one of the error codes above.
 
 # Development
 

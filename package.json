@@ -19,11 +19,13 @@
     "post-quantum",
     "ml-kem",
     "p-384",
-    "cnsa"
+    "cnsa",
+    "agent-skill"
   ],
   "files": [
     "lib",
-    "bin"
+    "bin",
+    "skills"
   ],
   "bin": {
     "edcrypt": "./bin/edcrypt"

@@ -7,6 +7,8 @@ if(nodeProblem) {
   process.exit(1);
 }
 
+const fsp = require('fs/promises');
+const path = require('path');
 const { parseArgs } = require('util');
 const { constants } = require('os');
 const {
@@ -14,63 +16,109 @@ const {
   decrypt,
   upgrade,
   keygen,
+  inspect,
+  readPrivateKey,
   loadRecipients,
   checkFile,
   removeTempFilesSync,
   EdcryptError
 } = require('../lib/edcrypt');
+const { exitCodeFor } = require('../lib/errors');
 const { readPassword } = require('../lib/prompt');
+const { askHuman, closeDialogsSync } = require('../lib/askpass');
 const { version } = require('../package.json');
 
-const USAGE = `Usage: edcrypt e <file> [password] [--legacy]
-       edcrypt d <file>.enc [password] [--legacy]
+const USAGE = `Usage: edcrypt e <file>... [--to <name>.pub ...] [-o <output>] [--force]
+       edcrypt d <file>.enc... [--key <name>.key] [-o <output>] [--force]
+       edcrypt info <file>...
        edcrypt upgrade <file>.enc...
+       edcrypt keygen <name>
 
-       edcrypt keygen <name> [passphrase]
-       edcrypt e <file> --to <name>.pub [--to <other>.pub ...]
-       edcrypt d <file>.enc --key <name>.key [passphrase]
-
-Password encryption:
-  e <file>        encrypt <file> to <file>.enc with a password
-  d <file>.enc    decrypt <file>.enc back to <file>
-  upgrade         convert files made with edcrypt 0.1.x to the current format,
-                  in place, keeping the same password. The plaintext is never
-                  written to disk, and each new file is verified before it
-                  replaces the old one. Files already upgraded are skipped.
-
-  Files are encrypted with AES-256-GCM using a key derived from the password
-  with scrypt. AES-256 is the symmetric cipher in NSA's CNSA 2.0 suite.
-
-Public-key (post-quantum) encryption:
-  keygen <name>   create <name>.key (your private key, protected by a
-                  passphrase) and <name>.pub (your public key, to share)
-  --to <pub>      encrypt to a public key instead of a password. Repeat it to
-                  encrypt to several people; any of them can decrypt
-  --key <key>     decrypt with your private key
-
-  Keys combine ML-KEM-1024 (NIST FIPS 203, post-quantum; NSA's CNSA 2.0) with
-  ECDH on P-384 (classical; NSA's CNSA 1.0), so an attacker has to break both.
+Commands:
+  e, encrypt   encrypt each <file> to <file>.enc, with a password or, with
+               --to, to public keys. The original file is kept.
+  d, decrypt   decrypt each <file>.enc to <file>. The .enc file is kept.
+  info         show how each file is encrypted and how to decrypt it. Needs no
+               password.
+  upgrade      convert files made with edcrypt 0.1.x to the current format, in
+               place, keeping the same password. Each new file is verified
+               before it replaces the old one. Files already upgraded are
+               skipped.
+  keygen       create <name>.key (your private key, protected by a passphrase)
+               and <name>.pub (your public key, to share).
 
 Options:
-  --legacy        use the original edcrypt 0.1.x format (AES-256-CBC with an
-                  unsalted SHA-256 key). Needed to decrypt files made with
-                  edcrypt 0.1.x; not recommended for new files.
-  -h, --help      show this help
-  -v, --version   show the version
+  --to <pub>          encrypt to a public key; repeat it to encrypt to several
+                      people, any of whom can decrypt. No password is needed.
+  --key <key>         decrypt with your private key
+  -o, --output <path> write to <path> instead (with one file only)
+  --force             replace an existing output file (never done otherwise)
+  --legacy            read or write the edcrypt 0.1.x format (AES-256-CBC with
+                      an unsalted SHA-256 key); needed only for 0.1.x files
+  --json              print the result as JSON on stdout
+  --password-stdin    read the password or passphrase from the first line of
+                      stdin, for scripts that take it from a secrets manager
+  -h, --help          show this help
+  -v, --version       show the version
 
-If no password or passphrase is given you are prompted for it, without echo.
-One given on the command line can be seen by other users and saved in your
-shell history. One starting with '-' must follow '--':
-  edcrypt e file.txt -- -my-password`;
+Passwords are never given on the command line. Unless --password-stdin is
+used, edcrypt asks a person: on the terminal, or, with no terminal (for example
+when an AI agent runs edcrypt), in a password dialog on screen that names the
+files. Set EDCRYPT_ASKPASS to a program to ask instead (it gets the message as
+its argument and prints the password), or EDCRYPT_NO_DIALOG=1 for no dialog.
+
+Exit status: 0 success, 1 failure, 2 bad command line, 3 no person could be
+asked for the password, 4 the person cancelled, 5 wrong password or key. With
+several files, the status is that of the first file that failed.
+
+Passwords: AES-256-GCM with a key derived by scrypt. Public keys: ML-KEM-1024
+(NIST FIPS 203, post-quantum) combined with ECDH on P-384.`;
 
 const LEGACY_WARNING =
   'Warning: --legacy writes the old edcrypt 0.1.x format (unsalted SHA-256 key, ' +
   'AES-256-CBC without integrity protection).\n' +
   'Use it only for compatibility with older edcrypt versions.';
 
-function fail(message) {
-  console.error(message);
-  process.exit(1);
+const COMMANDS = {
+  e: 'encrypt',
+  encrypt: 'encrypt',
+  d: 'decrypt',
+  decrypt: 'decrypt',
+  info: 'info',
+  upgrade: 'upgrade',
+  keygen: 'keygen'
+};
+
+// Options each command takes, besides --json, --help and --version.
+const COMMAND_OPTIONS = {
+  encrypt: ['to', 'legacy', 'output', 'force', 'password-stdin'],
+  decrypt: ['key', 'legacy', 'output', 'force', 'password-stdin'],
+  info: [],
+  upgrade: ['password-stdin'],
+  keygen: ['password-stdin']
+};
+
+const OPTION_HINTS = {
+  encrypt: { key: '--key is for decrypting; use --to <name>.pub to encrypt to a public key' },
+  decrypt: { to: '--to is for encrypting; use --key <name>.key to decrypt with your private key' }
+};
+
+// How the dialog introduces itself: edcrypt cannot know who ran it.
+const ASKER = 'A program on this computer (such as an AI agent) is using edcrypt to';
+const MAX_LISTED = 8;
+
+function usageError(message) {
+  return new EdcryptError(message, 'USAGE');
+}
+
+function errorInfo(err) {
+  return err instanceof EdcryptError
+    ? { code: err.code, message: err.message }
+    : { code: 'ERROR', message: err.message };
+}
+
+function shellQuote(arg) {
+  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
 function parseCli(argv) {
@@ -78,9 +126,13 @@ function parseCli(argv) {
     return parseArgs({
       args: argv,
       options: {
-        legacy: { type: 'boolean' },
         to: { type: 'string', multiple: true },
         key: { type: 'string' },
+        output: { type: 'string', short: 'o' },
+        force: { type: 'boolean' },
+        legacy: { type: 'boolean' },
+        json: { type: 'boolean' },
+        'password-stdin': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' }
       },
@@ -88,226 +140,429 @@ function parseCli(argv) {
       strict: true
     });
   } catch(err) {
-    return fail(`${err.message}\n\n${USAGE}`);
+    throw usageError(err.message);
   }
 }
 
-// Prompts for a secret; asks twice when creating something new on a terminal.
-async function promptSecret(prompt, { confirm = false } = {}) {
-  const secret = await readPassword(`${prompt}: `);
+// A file's full path, as shown in a dialog. Whoever runs edcrypt chooses the file names,
+// so control and bidirectional formatting characters are shown as escapes: a name cannot
+// add lines to the message or make text appear in a different order.
+function showPath(file) {
+  return path.resolve(file).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+    ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
 
-  if(secret && confirm && process.stdin.isTTY) {
-    const confirmation = await readPassword(`Confirm ${prompt.toLowerCase()}: `);
+// Lists files (and where each is written) for a dialog, with full paths so the person
+// can see exactly what is affected.
+function listFiles(plan) {
+  const lines = plan.slice(0, MAX_LISTED).map(({ file, output }) => output && output !== file
+    ? `${showPath(file)}\n    → ${showPath(output)}`
+    : showPath(file));
 
-    if(confirmation !== secret) {
-      fail(`${prompt}s do not match`);
+  if(plan.length > MAX_LISTED) {
+    lines.push(`…and ${plan.length - MAX_LISTED} more`);
+  }
+
+  return lines.join('\n');
+}
+
+function lowerFirst(text) {
+  return text[0].toLowerCase() + text.slice(1);
+}
+
+/**
+ * Gets a password from a person (or from stdin with --password-stdin).
+ *
+ * @param {object} cli
+ * @param {object} options
+ * @param {string} options.label e.g. 'Password', for the terminal prompt and messages
+ * @param {boolean} [options.confirm] ask twice: the password is being chosen
+ * @param {{message: string, confirmMessage?: string, button: string}} options.dialog
+ */
+async function getSecret(cli, { label, confirm = false, dialog }) {
+  let secret;
+
+  if(cli.values['password-stdin']) {
+    secret = await readPassword(`${label}: `);
+  } else if(process.stdin.isTTY) {
+    secret = await readPassword(`${label}: `);
+
+    if(secret && confirm && await readPassword(`Confirm ${lowerFirst(label)}: `) !== secret) {
+      throw new EdcryptError(`${label}s do not match`, 'PASSWORD_MISMATCH');
     }
+  } else {
+    const rerun = ['edcrypt', ...cli.argv.filter(arg => arg !== '--json')].map(shellQuote).join(' ');
+    const fallback = `A person can run this in their own terminal instead:\n  ${rerun}`;
+
+    secret = await askHuman({ message: dialog.message, button: confirm ? 'Next' : dialog.button, fallback });
+
+    if(secret && confirm) {
+      const again = await askHuman({ message: dialog.confirmMessage, button: dialog.button, fallback });
+
+      if(again !== secret) {
+        throw new EdcryptError(`${label}s do not match`, 'PASSWORD_MISMATCH');
+      }
+    }
+  }
+
+  if(!secret) {
+    throw new EdcryptError(`${label} required`, 'PASSWORD_REQUIRED');
   }
 
   return secret;
 }
 
-function rejectOptions(values, command, names) {
-  for(const name of names) {
-    if(values[name] !== undefined) {
-      fail(`${command} does not take --${name}`);
-    }
-  }
-}
-
-async function runUpgrade(files, values) {
-  rejectOptions(values, 'upgrade', ['legacy', 'to', 'key']);
-
+// Checks every file before anything is asked or written, so a person is never asked for a
+// password for a command that cannot succeed. Returns [{file, output}].
+async function planFiles(cli, files, check) {
   if(!files.length) {
-    fail('Filename required');
+    throw usageError('File name required');
   }
 
-  for(const file of files) {
-    await checkFile({ mode: 'upgrade', file });
+  if(cli.values.output !== undefined && files.length > 1) {
+    throw usageError('--output can only be used with one file');
   }
 
-  const password = await promptSecret('Password');
-  if(!password) {
-    fail('Password required');
-  }
+  const plan = [];
+  const seen = new Set();
 
-  let failures = 0;
+  for(const [i, file] of files.entries()) {
+    if(seen.has(path.resolve(file))) {
+      continue;
+    }
+    seen.add(path.resolve(file));
 
-  for(const file of files) {
     try {
-      const result = await upgrade({ file, password });
-      console.error(result === 'current'
-        ? `'${file}' is already in the current format`
-        : `Upgraded '${file}'`);
+      const { output } = await check(file);
+      plan.push({ file, output });
     } catch(err) {
-      failures++;
-      console.error(`'${file}': ${err.message}`);
+      if(err instanceof EdcryptError && err.code === 'NOT_FOUND' && i > 0) {
+        err.message += ' (passwords are not given on the command line; edcrypt asks for them)';
+      }
+      throw err;
     }
   }
 
-  if(failures) {
-    fail(`${failures} of ${files.length} file(s) could not be upgraded and were left unchanged`);
-  }
+  return plan;
 }
 
-async function runKeygen([name, passphraseArg, ...extra], values) {
-  rejectOptions(values, 'keygen', ['legacy', 'to', 'key']);
+// Runs `action` on each planned file, recording each result; one file failing does not
+// stop the others.
+async function eachFile(cli, plan, action, describe) {
+  const results = [];
 
-  if(!name) {
-    fail('Key name required, e.g. edcrypt keygen alice');
+  for(const item of plan) {
+    try {
+      const result = { file: item.file, ok: true, ...await action(item) };
+      results.push(result);
+      cli.say(describe(result));
+    } catch(err) {
+      results.push({ file: item.file, ok: false, error: errorInfo(err) });
+      // Most messages already name the file.
+      cli.say(err.message.includes(`'${item.file}'`) ? err.message : `'${item.file}': ${err.message}`);
+    }
   }
 
-  if(extra.length) {
-    fail(`Unexpected argument '${extra[0]}'. Quote a passphrase that contains spaces.`);
-  }
-
-  const passphrase = passphraseArg || await promptSecret('Passphrase', { confirm: true });
-  if(!passphrase) {
-    fail('Passphrase required to protect the private key');
-  }
-
-  const { privateKeyFile, publicKeyFile, fingerprint } = await keygen({ name, passphrase });
-
-  console.error(`Private key: '${privateKeyFile}'. Keep it safe and backed up; without it and its`);
-  console.error('             passphrase, files encrypted to this key cannot be recovered.');
-  console.error(`Public key:  '${publicKeyFile}'. Share it with anyone who should encrypt files for you.`);
-  console.error(`Fingerprint: ${fingerprint}`);
+  return results;
 }
 
-async function runEncrypt(file, passwordArg, values) {
+async function runEncrypt(cli, files) {
+  const { values } = cli;
   const recipients = values.to || [];
-  const legacy = Boolean(values.legacy);
+  const force = Boolean(values.force);
 
-  if(values.key !== undefined) {
-    fail('--key is for decrypting; use --to <name>.pub to encrypt to a public key');
+  if(recipients.length && values.legacy) {
+    throw usageError('--legacy cannot be combined with --to');
   }
 
-  if(recipients.length) {
-    if(legacy) {
-      fail('--legacy cannot be combined with --to');
-    }
-
-    if(passwordArg) {
-      fail('A password is not used with --to');
-    }
+  if(recipients.length && values['password-stdin']) {
+    throw usageError('No password is used with --to; remove --password-stdin');
   }
 
-  await checkFile({ mode: 'e', file });
+  const plan = await planFiles(cli, files, file => checkFile({ mode: 'e', file, output: values.output, force, recipients }));
+  const describe = ({ file, output }) => `Encrypted '${file}' -> '${output}'`;
 
   if(recipients.length) {
     const loaded = await loadRecipients(recipients);
-    const output = await encrypt({ file, recipients: loaded.map(recipient => recipient.publicKey) });
-    console.error(`Encrypted '${file}' -> '${output}' for:`);
+    const publicKeys = loaded.map(recipient => recipient.publicKey);
 
+    cli.say('Encrypting to:');
     for(const { fingerprint, source } of loaded) {
-      console.error(`  ${fingerprint}  ${source === null ? '(public key given on the command line)' : source}`);
+      cli.say(`  ${fingerprint}  ${source === null ? '(public key given on the command line)' : source}`);
     }
 
-    return;
+    const results = await eachFile(cli, plan, async ({ file, output }) => ({
+      output: await encrypt({ file, output, force, recipients: publicKeys })
+    }), describe);
+
+    return {
+      method: 'public-key',
+      recipients: loaded.map(({ fingerprint, source }) => ({ fingerprint, source })),
+      results
+    };
   }
 
-  if(legacy) {
-    console.error(LEGACY_WARNING);
+  if(values.legacy) {
+    cli.say(LEGACY_WARNING);
   }
 
-  const password = passwordArg || await promptSecret('Password', { confirm: true });
-  if(!password) {
-    fail('Password required');
-  }
+  const password = await getSecret(cli, {
+    label: 'Password',
+    confirm: true,
+    dialog: {
+      message: `${ASKER} encrypt with a password:\n\n${listFiles(plan)}\n\n` +
+        'Choose a password. Anyone who has it can decrypt these files.',
+      confirmMessage: `Enter the same password again to encrypt:\n\n${listFiles(plan)}`,
+      button: 'Encrypt'
+    }
+  });
 
-  const output = await encrypt({ file, password, legacy });
-  console.error(`Encrypted '${file}' -> '${output}'`);
+  const legacy = Boolean(values.legacy);
+  const results = await eachFile(cli, plan, async ({ file, output }) => ({
+    output: await encrypt({ file, output, force, password, legacy })
+  }), describe);
+
+  return { method: legacy ? 'legacy' : 'password', ...legacy && { warning: LEGACY_WARNING }, results };
 }
 
-async function runDecrypt(file, secretArg, values) {
-  const legacy = Boolean(values.legacy);
+async function runDecrypt(cli, files) {
+  const { values } = cli;
   const { key } = values;
-
-  if(values.to) {
-    fail('--to is for encrypting; use --key <name>.key to decrypt with your private key');
-  }
+  const legacy = Boolean(values.legacy);
+  const force = Boolean(values.force);
 
   if(key !== undefined && legacy) {
-    fail('--legacy cannot be combined with --key');
+    throw usageError('--legacy cannot be combined with --key');
   }
 
-  await checkFile({ mode: 'd', file, legacy, key });
+  const plan = await planFiles(cli, files, file => checkFile({ mode: 'd', file, legacy, key, output: values.output, force }));
+  const describe = ({ file, output }) => `Decrypted '${file}' -> '${output}'`;
 
   if(key !== undefined) {
-    const passphrase = secretArg || await promptSecret(`Passphrase for ${key}`);
-    if(!passphrase) {
-      fail('Passphrase required');
+    const passphrase = await getSecret(cli, {
+      label: `Passphrase for ${key}`,
+      dialog: {
+        message: `${ASKER} decrypt with your private key ${showPath(key)}:\n\n${listFiles(plan)}\n\n` +
+          "Enter the key's passphrase only if you started or approved this.",
+        button: 'Decrypt'
+      }
+    });
+
+    const privateKey = await readPrivateKey(key, passphrase);
+    const results = await eachFile(cli, plan, async ({ file, output }) => ({
+      output: await decrypt({ file, output, force, privateKey })
+    }), describe);
+
+    return { method: 'public-key', key, results };
+  }
+
+  const password = await getSecret(cli, {
+    label: 'Password',
+    dialog: {
+      message: `${ASKER} decrypt:\n\n${listFiles(plan)}\n\nEnter the password only if you started or approved this.`,
+      button: 'Decrypt'
     }
+  });
 
-    const output = await decrypt({ file, key, passphrase });
-    console.error(`Decrypted '${file}' -> '${output}'`);
-    return;
-  }
-
-  const password = secretArg || await promptSecret('Password');
-  if(!password) {
-    fail('Password required');
-  }
-
-  const output = await decrypt({ file, password, legacy });
-  console.error(`Decrypted '${file}' -> '${output}'`);
+  const results = await eachFile(cli, plan, async ({ file, output }) => ({
+    output: await decrypt({ file, output, force, password, legacy })
+  }), describe);
 
   if(legacy) {
-    console.error(`Tip: 'edcrypt upgrade ${file}' converts it to the current format in place.`);
+    for(const { file } of results.filter(result => result.ok)) {
+      cli.say(`Tip: 'edcrypt upgrade ${shellQuote(file)}' converts it to the current format in place.`);
+    }
   }
+
+  return { method: legacy ? 'legacy' : 'password', results };
 }
 
-async function main() {
-  const { values, positionals } = parseCli(process.argv.slice(2));
+function decryptHint(file, extra = '') {
+  const output = path.extname(file) === '.enc' ? '' : ' -o <output file>';
+  return `edcrypt d ${shellQuote(file)}${extra}${output}`;
+}
+
+const INFO_TEXT = {
+  password: ({ file, kdf }) =>
+    `encrypted with a password (scrypt N=2^${kdf.log2N}, r=${kdf.r}, p=${kdf.p}); decrypt: ${decryptHint(file)}`,
+  'public-key': ({ file, recipients }) =>
+    `encrypted to ${recipients} public key${recipients === 1 ? '' : 's'}; decrypt: ${decryptHint(file, ' --key <your .key file>')}`,
+  'public-key-file': ({ fingerprint }) =>
+    `an edcrypt public key, fingerprint ${fingerprint}`,
+  unrecognized: ({ file }) =>
+    'not in the current edcrypt format. It may be an edcrypt 0.1.x file, which cannot be ' +
+    `recognized; if so, decrypt: ${decryptHint(file, ' --legacy')}`
+};
+
+async function runInfo(cli, files) {
+  if(!files.length) {
+    throw usageError('File name required');
+  }
+
+  const results = await eachFile(cli, files.map(file => ({ file })), async ({ file }) => {
+    const info = await inspect(file);
+    const hint = INFO_TEXT[info.format]({ file, ...info });
+
+    return { ...info, description: hint };
+  }, ({ file, description }) => `'${file}': ${description}`);
+
+  return { results };
+}
+
+async function runUpgrade(cli, files) {
+  const plan = await planFiles(cli, files, file => checkFile({ mode: 'upgrade', file }));
+
+  const password = await getSecret(cli, {
+    label: 'Password',
+    dialog: {
+      message: `${ASKER} convert these edcrypt 0.1.x files to the current format, in place:\n\n` +
+        `${listFiles(plan)}\n\nEnter their password only if you started or approved this.`,
+      button: 'Upgrade'
+    }
+  });
+
+  const results = await eachFile(cli, plan, async ({ file }) => ({
+    status: await upgrade({ file, password })
+  }), ({ file, status }) => status === 'current'
+    ? `'${file}' is already in the current format`
+    : `Upgraded '${file}'`);
+
+  const failures = results.filter(result => !result.ok).length;
+  if(failures) {
+    cli.say(`${failures} of ${results.length} file(s) could not be upgraded and were left unchanged`);
+  }
+
+  return { results };
+}
+
+async function runKeygen(cli, [name, ...extra]) {
+  if(!name) {
+    throw usageError('Key name required, e.g. edcrypt keygen alice');
+  }
+
+  if(extra.length) {
+    throw usageError(`keygen takes one name; unexpected '${extra[0]}' (passphrases are not given on the command line)`);
+  }
+
+  for(const file of [`${name}.key`, `${name}.pub`]) {
+    const found = await fsp.lstat(file).then(() => true, err => {
+      if(err.code === 'ENOENT') {
+        return false;
+      }
+      throw err;
+    });
+
+    if(found) {
+      throw new EdcryptError(`'${file}' already exists; refusing to overwrite it`, 'OUTPUT_EXISTS');
+    }
+  }
+
+  const base = showPath(name);
+  const passphrase = await getSecret(cli, {
+    label: 'Passphrase',
+    confirm: true,
+    dialog: {
+      message: `${ASKER} create a new key pair:\n\n${base}.key (private key)\n${base}.pub (public key)\n\n` +
+        'Choose a passphrase to protect the private key. Without the key file and its ' +
+        'passphrase, files encrypted to this key cannot be decrypted.',
+      confirmMessage: `Enter the same passphrase again to create the key pair:\n\n${base}.key\n${base}.pub`,
+      button: 'Create'
+    }
+  });
+
+  const { privateKeyFile, publicKeyFile, fingerprint } = await keygen({ name, passphrase });
+
+  cli.say(`Private key: '${privateKeyFile}'. Keep it safe and backed up; without it and its`);
+  cli.say('             passphrase, files encrypted to this key cannot be recovered.');
+  cli.say(`Public key:  '${publicKeyFile}'. Share it with anyone who should encrypt files for you.`);
+  cli.say(`Fingerprint: ${fingerprint}`);
+
+  return { privateKey: privateKeyFile, publicKey: publicKeyFile, fingerprint };
+}
+
+const RUNNERS = {
+  encrypt: runEncrypt,
+  decrypt: runDecrypt,
+  info: runInfo,
+  upgrade: runUpgrade,
+  keygen: runKeygen
+};
+
+async function main(cli) {
+  const { values, positionals } = parseCli(cli.argv);
+  cli.values = values;
 
   if(values.help) {
     console.log(USAGE);
-    return;
+    return null;
   }
 
   if(values.version) {
     console.log(version);
-    return;
+    return null;
   }
 
-  const [mode, ...args] = positionals;
+  const [name, ...args] = positionals;
+  const command = COMMANDS[name];
 
-  if(mode === 'upgrade') {
-    return runUpgrade(args, values);
+  if(!command) {
+    throw usageError(`${name ? `Unknown command '${name}'` : 'Command required'}; use e, d, info, upgrade or keygen`);
   }
 
-  if(mode === 'keygen') {
-    return runKeygen(args, values);
+  cli.command = command;
+
+  for(const option of ['to', 'key', 'legacy', 'output', 'force', 'password-stdin']) {
+    if(values[option] !== undefined && !COMMAND_OPTIONS[command].includes(option)) {
+      throw usageError((OPTION_HINTS[command] || {})[option] || `${name} does not take --${option}`);
+    }
   }
 
-  if(mode !== 'e' && mode !== 'd') {
-    fail(`Mode ${mode ? `'${mode}' ` : ''}invalid\nOptions: [e]ncrypt | [d]ecrypt | upgrade | keygen\n\n${USAGE}`);
-  }
-
-  const [file, secretArg, ...extra] = args;
-
-  if(!file) {
-    fail('Filename required');
-  }
-
-  if(extra.length) {
-    fail(`Unexpected argument '${extra[0]}'. Quote a password that contains spaces.`);
-  }
-
-  return mode === 'e' ? runEncrypt(file, secretArg, values) : runDecrypt(file, secretArg, values);
+  return RUNNERS[command](cli, args);
 }
 
-// On Ctrl+C or termination, remove any partly written output (a decryption in progress
-// holds part of the plaintext) before exiting.
+// On Ctrl+C or termination, close any password dialog and remove any partly written
+// output (a decryption in progress holds part of the plaintext) before exiting.
 for(const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => {
+    closeDialogsSync();
     removeTempFilesSync();
-    console.error(`\nInterrupted; the partly written file was removed`);
+    console.error('\nInterrupted; any partly written file was removed');
     process.exit(128 + constants.signals[signal]);
   });
 }
 
-main().catch(err => {
-  console.error(err instanceof EdcryptError ? err.message : `edcrypt: ${err.message}`);
-  process.exit(1);
-});
+async function run() {
+  const argv = process.argv.slice(2);
+  const json = argv.includes('--json');
+  const cli = { argv, json, command: null, values: {}, say: message => json || console.error(message) };
+
+  try {
+    const body = await main(cli);
+
+    if(body === null) {
+      return;
+    }
+
+    const failed = (body.results || []).find(result => !result.ok);
+
+    if(json) {
+      console.log(JSON.stringify({ ok: !failed, command: cli.command, ...body }));
+    }
+
+    process.exitCode = failed ? exitCodeFor(failed.error.code) : 0;
+  } catch(err) {
+    const info = errorInfo(err);
+
+    if(json) {
+      console.log(JSON.stringify({ ok: false, command: cli.command, error: info }));
+    } else if(!(err instanceof EdcryptError)) {
+      console.error(`edcrypt: ${err.message}`);
+    } else {
+      console.error(info.code === 'USAGE' ? `${err.message}\nRun 'edcrypt --help' for usage.` : err.message);
+    }
+
+    process.exitCode = exitCodeFor(info.code);
+  }
+}
+
+run();

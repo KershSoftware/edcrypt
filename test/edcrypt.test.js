@@ -8,7 +8,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const { encrypt, decrypt, upgrade, checkFile, removeTempFilesSync, EdcryptError } = require('../lib/edcrypt');
+const { encrypt, decrypt, upgrade, inspect, checkFile, removeTempFilesSync, EdcryptError } = require('../lib/edcrypt');
 const { PREAMBLE_LEN, CHUNK_LEN, TAG_LEN, MAGIC } = require('../lib/v2');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
@@ -99,7 +99,7 @@ describe('v2 format', () => {
   test('salts every encryption', async () => {
     const file = write('same.txt', 'same plaintext');
     const first = fs.readFileSync(await encryptFast(file));
-    const second = fs.readFileSync(await encryptFast(file));
+    const second = fs.readFileSync(await encrypt({ file, password: 'pw', kdf: FAST_KDF, force: true }));
 
     assert.notDeepEqual(first, second);
   });
@@ -113,11 +113,11 @@ describe('v2 format', () => {
     assert.equal(fs.readFileSync(path.join(dir, 'plain.bin'), 'utf8'), 'unicode');
   });
 
-  test('rejects a wrong password without touching an existing file', async () => {
+  test('rejects a wrong password without touching an existing file, even with force', async () => {
     const encrypted = await sealed('secret');
     const existing = write('plain.bin', 'keep me');
 
-    await assertRejectsWith(decrypt({ file: encrypted, password: 'wrong' }), /Wrong password/);
+    await assertRejectsWith(decrypt({ file: encrypted, password: 'wrong', force: true }), /Wrong password/);
     assert.equal(fs.readFileSync(existing, 'utf8'), 'keep me');
     assert.deepEqual(listDir(), ['plain.bin', 'plain.bin.enc']);
   });
@@ -240,11 +240,11 @@ describe('legacy format (--legacy)', () => {
     assert.equal(fs.readFileSync(file, 'utf8'), 'legacy round trip');
   });
 
-  test('rejects a wrong password without touching an existing file', async () => {
+  test('rejects a wrong password without touching an existing file, even with force', async () => {
     const encrypted = copyFixture('legacy-binary.bin.enc');
     const existing = write('legacy-binary.bin', 'keep me');
 
-    await assertRejectsWith(decrypt({ file: encrypted, password: 'wrong', legacy: true }), /Wrong password/);
+    await assertRejectsWith(decrypt({ file: encrypted, password: 'wrong', legacy: true, force: true }), /Wrong password/);
     assert.equal(fs.readFileSync(existing, 'utf8'), 'keep me');
     assert.deepEqual(listDir(), ['legacy-binary.bin', 'legacy-binary.bin.enc']);
   });
@@ -394,7 +394,7 @@ describe('file handling', () => {
   test('requires a .enc file to decrypt', async () => {
     const file = write('plain.txt', 'x');
 
-    await assertRejectsWith(decrypt({ file, password: 'pw' }), /type '.enc'/);
+    await assertRejectsWith(decrypt({ file, password: 'pw' }), /does not end in '\.enc'; give the output file/);
   });
 
   test('reports missing files and directories', async () => {
@@ -414,5 +414,104 @@ describe('file handling', () => {
     const output = await decrypt({ file: encrypted, password: 'pw' });
 
     assert.equal(fs.statSync(output).mode & 0o077, 0);
+  });
+});
+
+function assertRejectsWithCode(promise, code) {
+  return assert.rejects(promise, err => err instanceof EdcryptError && err.code === code);
+}
+
+describe('output files', () => {
+  test('are never replaced unless force is set', async () => {
+    const file = write('note.txt', 'new');
+    write('note.txt.enc', 'existing encrypted');
+
+    await assertRejectsWithCode(encryptFast(file), 'OUTPUT_EXISTS');
+    assert.equal(fs.readFileSync(path.join(dir, 'note.txt.enc'), 'utf8'), 'existing encrypted');
+
+    await encrypt({ file, password: 'pw', kdf: FAST_KDF, force: true });
+    assert.notEqual(fs.readFileSync(path.join(dir, 'note.txt.enc'), 'utf8'), 'existing encrypted');
+
+    write('note.txt', 'edited since');
+    await assertRejectsWithCode(decrypt({ file: path.join(dir, 'note.txt.enc'), password: 'pw' }), 'OUTPUT_EXISTS');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'edited since');
+
+    await decrypt({ file: path.join(dir, 'note.txt.enc'), password: 'pw', force: true });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'new');
+    assert.deepEqual(listDir(), ['note.txt', 'note.txt.enc']);
+  });
+
+  test('can be named with output, for any input name', async () => {
+    const file = write('report', 'any name');
+    const encrypted = await encrypt({ file, password: 'pw', kdf: FAST_KDF, output: path.join(dir, 'sealed.bin') });
+    assert.equal(encrypted, path.join(dir, 'sealed.bin'));
+
+    const decrypted = await decrypt({ file: encrypted, password: 'pw', output: path.join(dir, 'opened.txt') });
+    assert.equal(decrypted, path.join(dir, 'opened.txt'));
+    assert.equal(fs.readFileSync(decrypted, 'utf8'), 'any name');
+  });
+
+  test('cannot be the input file', async () => {
+    const file = write('note.txt', 'x');
+
+    await assertRejectsWithCode(encrypt({ file, password: 'pw', output: file, force: true }), 'USAGE');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'x');
+  });
+
+  test('are checked by checkFile before any password is needed', async () => {
+    const file = write('note.txt', 'x');
+    assert.deepEqual(await checkFile({ mode: 'e', file }), { output: `${file}.enc` });
+
+    write('note.txt.enc', 'x');
+    await assertRejectsWithCode(checkFile({ mode: 'e', file }), 'OUTPUT_EXISTS');
+    assert.deepEqual(await checkFile({ mode: 'e', file, force: true }), { output: `${file}.enc` });
+  });
+});
+
+describe('error codes', () => {
+  test('identify each kind of failure', async () => {
+    const encrypted = await sealed('coded');
+
+    await assertRejectsWithCode(decrypt({ file: encrypted, password: 'wrong' }), 'WRONG_PASSWORD');
+    await assertRejectsWithCode(decrypt({ file: path.join(dir, 'missing.enc'), password: 'pw' }), 'NOT_FOUND');
+    await assertRejectsWithCode(decrypt({ file: encrypted, password: 'pw', legacy: true }), 'WRONG_METHOD');
+    await assertRejectsWithCode(decrypt({ file: encrypted, key: 'x.key', passphrase: 'pw' }), 'WRONG_METHOD');
+
+    const bytes = fs.readFileSync(encrypted);
+    bytes[bytes.length - 5] ^= 1;
+    fs.writeFileSync(encrypted, bytes);
+    await assertRejectsWithCode(decrypt({ file: encrypted, password: 'pw' }), 'CORRUPTED');
+
+    bytes[MAGIC.length] = 9;
+    fs.writeFileSync(encrypted, bytes);
+    await assertRejectsWithCode(decrypt({ file: encrypted, password: 'pw' }), 'UNSUPPORTED_VERSION');
+  });
+});
+
+describe('inspect', () => {
+  test('describes password-encrypted files', async () => {
+    const encrypted = await sealed('x');
+
+    assert.deepEqual(await inspect(encrypted), { format: 'password', version: 2, kdf: FAST_KDF });
+    assert.deepEqual(await inspect(copyFixture('v2-hello.txt.enc')), { format: 'password', version: 2, kdf: { log2N: 18, r: 8, p: 1 } });
+  });
+
+  test('describes files encrypted to public keys, and public key files', async () => {
+    assert.deepEqual(await inspect(copyFixture('v3-hello.txt.enc')), { format: 'public-key', version: 3, recipients: 1 });
+
+    const pub = copyFixture('v3-key.pub');
+    const fingerprint = fs.readFileSync(pub, 'utf8').match(/# fingerprint: (.*)/)[1];
+    assert.deepEqual(await inspect(pub), { format: 'public-key-file', fingerprint });
+  });
+
+  test('cannot recognize 0.1.x files, which look like random data', async () => {
+    assert.deepEqual(await inspect(copyFixture('legacy-hello.txt.enc')), { format: 'unrecognized' });
+    assert.deepEqual(await inspect(write('notes.txt', 'plain text')), { format: 'unrecognized' });
+  });
+
+  test('reports missing, truncated and unsupported files', async () => {
+    await assertRejectsWithCode(inspect(path.join(dir, 'missing.enc')), 'NOT_FOUND');
+    await assertRejectsWithCode(inspect(write('short.enc', 'edcrypt')), 'CORRUPTED');
+    await assertRejectsWithCode(inspect(write('future.enc', Buffer.concat([MAGIC, Buffer.from([9]), Buffer.alloc(200)]))), 'UNSUPPORTED_VERSION');
   });
 });

@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const { encrypt, decrypt, keygen, EdcryptError } = require('../lib/edcrypt');
+const { encrypt, decrypt, keygen, readPrivateKey, EdcryptError } = require('../lib/edcrypt');
 const keys = require('../lib/keys');
 const v3 = require('../lib/v3');
 const { CHUNK_LEN, TAG_LEN } = require('../lib/stream');
@@ -409,6 +409,19 @@ describe('v3 format', () => {
     assert.equal(fs.existsSync(at('plain.bin')), false);
   });
 
+  test('decrypts several files with a private key read once', async () => {
+    const first = await sealedTo('first', ['alice']);
+    fs.renameSync(first, at('first.enc'));
+    const second = await sealedTo('second', ['alice']);
+
+    const privateKey = await readPrivateKey(at('alice.key'), 'alice passphrase');
+    await decrypt({ file: at('first.enc'), privateKey, output: at('first.txt') });
+    await decrypt({ file: second, privateKey });
+
+    assert.equal(fs.readFileSync(at('first.txt'), 'utf8'), 'first');
+    assert.equal(fs.readFileSync(at('plain.bin'), 'utf8'), 'second');
+  });
+
   test('encrypts to a recipient listed twice only once', async () => {
     const encrypted = await encrypt({
       file: (fs.writeFileSync(at('note.txt'), 'x'), at('note.txt')),
@@ -418,11 +431,11 @@ describe('v3 format', () => {
     assert.equal(fs.readFileSync(encrypted)[v3.FIXED_LEN - 1], 1);
   });
 
-  test('rejects a wrong passphrase without writing anything', async () => {
+  test('rejects a wrong passphrase without writing anything, even with force', async () => {
     const encrypted = await sealedTo('secret', ['alice']);
     fs.writeFileSync(at('plain.bin'), 'keep me');
 
-    await assertRejectsWith(openAs(encrypted, 'alice', 'wrong'), /Wrong passphrase/);
+    await assertRejectsWith(decrypt({ file: encrypted, key: at('alice.key'), passphrase: 'wrong', force: true }), /Wrong passphrase/);
     assert.equal(fs.readFileSync(at('plain.bin'), 'utf8'), 'keep me');
   });
 
