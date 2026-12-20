@@ -8,7 +8,8 @@ public keys.
 - **Password:** files are encrypted with **AES-256-GCM**, using a key derived from your
   password with **scrypt**.
 - **Public key:** files are encrypted to one or more public keys using **ML-KEM-1024**
-  (NIST's post-quantum key-establishment standard, FIPS 203).
+  (NIST's post-quantum key-establishment standard, FIPS 203) combined with **ECDH on
+  P-384**, so an attacker has to break both.
 
 AES-256, ML-KEM-1024 and SHA-512 are the algorithms NSA's
 [CNSA 2.0](#nsa-cnsa-20) suite specifies for protecting data against quantum computers.
@@ -79,7 +80,7 @@ encrypting never holds anything that can decrypt.
     Decrypted 'report.pdf.enc' -> 'report.pdf'
 
 Repeat `--to` to encrypt one file for several people; each of them can decrypt it with
-their own key. `--to` also accepts the `edcrypt-mlkem1024:...` key line itself in place of a
+their own key. `--to` also accepts the `edcrypt-mlkem1024-p384:...` key line itself in place of a
 file. Compare fingerprints when you receive someone's public key, to be sure it is
 theirs.
 
@@ -131,7 +132,11 @@ NSA's CNSA 2.0 suite, built for the post-quantum transition, specifies **AES-256
 symmetric encryption.
 
 **Public-key mode** is where ML-KEM is needed. edcrypt uses **ML-KEM-1024**, the
-strongest of FIPS 203's three parameter sets and the one CNSA 2.0 specifies.
+strongest of FIPS 203's three parameter sets and the one CNSA 2.0 specifies, combined
+with **ECDH on P-384**, a classical elliptic-curve key exchange. Each file key is
+protected by a secret derived from both, so an attacker has to break both: a quantum
+computer would break P-384 but not ML-KEM, and P-384 stands should a flaw be found in the
+much newer ML-KEM.
 
 ## NSA CNSA 2.0
 
@@ -143,18 +148,23 @@ data:
 | Purpose | CNSA 2.0 | edcrypt |
 |---|---|---|
 | Symmetric encryption | AES-256 | AES-256-GCM |
-| Key establishment | ML-KEM-1024 | ML-KEM-1024 |
+| Key establishment | ML-KEM-1024 | ML-KEM-1024, combined with ECDH on P-384 |
 | Hashing | SHA-384 or SHA-512 | SHA-512 (HMAC-SHA-512 header MACs, HKDF-SHA-512, key checksums and fingerprints) |
 | Signatures | ML-DSA-87 | not used: edcrypt does not sign files |
 
-ML-KEM-1024 is used on its own, not combined with a classical algorithm such as X25519.
-NSA's CNSA 2.0 FAQ says NSA is confident in the CNSA 2.0 algorithms on their own and
-will not require hybrid key establishment. A hybrid would keep a classical safety net in case a
-flaw is found in the much newer ML-KEM, at the cost of a non-CNSA algorithm in the file
-format; edcrypt follows NSA's choice.
+CNSA 2.0 does not require a hybrid: NSA's CNSA 2.0 FAQ says NSA is confident in the
+CNSA 2.0 algorithms on their own. edcrypt adds one because of newer advice. In November
+2026 Anthropic published a theoretical quantum attack on the lattice problems that ML-KEM
+and ML-DSA are built on. The Cryptography Incident Review Group judged it far from
+practical, but expects it to improve. It recommends choosing the highest security level
+of the NIST standards, and encourages hybrids that combine schemes based on different
+mathematical foundations. edcrypt does both.
 
-Two things are outside CNSA 2.0:
+Three things are outside CNSA 2.0:
 
+- **ECDH on P-384.** P-384 is the curve NSA's previous suite, CNSA 1.0, specified, and
+  CNSA 2.0 plans to retire classical public-key algorithms. In edcrypt it can only add
+  protection: the shared secret stays as strong as ML-KEM-1024 even if P-384 is broken.
 - **Password-based key derivation.** CNSA 2.0 does not cover turning a password into a
   key. edcrypt uses scrypt, which is memory-hard: each guess needs 256 MiB of memory,
   which makes guessing on GPUs and custom hardware expensive. NIST's one approved
@@ -182,10 +192,11 @@ Use a long, unique passphrase.
 
 ## Dependencies
 
-None. edcrypt uses only Node's built-in `crypto` module, which provides ML-KEM-1024
-through OpenSSL. The test suite checks it against NIST's ACVP test vectors for ML-KEM-1024
-key generation, decapsulation (including implicit rejection of modified ciphertexts) and
-encapsulation key checks.
+None. edcrypt uses only Node's built-in `crypto` module, which provides ML-KEM-1024 and
+P-384 through OpenSSL. The test suite checks ML-KEM-1024 against NIST's ACVP test vectors
+for key generation, decapsulation (including implicit rejection of modified ciphertexts)
+and encapsulation key checks, and P-384 against the RFC 5903 test vector. It also
+decrypts a committed file using only the format description below.
 
 # File formats
 
@@ -221,17 +232,32 @@ crafted header cannot exhaust memory or stall decryption.
 | 0 | 7 | magic `edcrypt` (ASCII) |
 | 7 | 1 | format version, `0x03` |
 | 8 | 1 | number of recipients *n* (1&ndash;255) |
-| 9 | 1616 &times; *n* | one stanza per recipient, as below |
-| 9 + 1616*n* | 64 | HMAC-SHA-512(*mac key*, all bytes before this field) |
-| 73 + 1616*n* | &hellip; | payload chunks |
+| 9 | 1713 &times; *n* | one stanza per recipient, as below |
+| 9 + 1713*n* | 64 | HMAC-SHA-512(*mac key*, all bytes before this field) |
+| 73 + 1713*n* | &hellip; | payload chunks |
 
 A random 32-byte *file key* is generated for each file, and each stanza wraps it for one
 recipient:
 
-    stanza      = ML-KEM-1024 ciphertext (1568 bytes) || AES-256-GCM(wrap key, nonce = 0, file key) (48 bytes)
-    wrap key    = HKDF-SHA-512(ML-KEM-1024 shared secret, salt = empty, info = "edcrypt v3 file key wrap", 32 bytes)
-    mac key     = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 header mac", 64 bytes)
-    payload key = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 payload key", 32 bytes)
+    stanza        = ML-KEM-1024 ciphertext (1568 bytes)
+                    || ephemeral P-384 public key (97 bytes)
+                    || AES-256-GCM(wrap key, nonce = 0, file key) (48 bytes)
+    shared secret = HKDF-SHA-512(
+                      ML-KEM-1024 shared secret (32 bytes) || ECDH shared secret (48 bytes),
+                      salt = empty,
+                      info = "edcrypt ML-KEM-1024 + P-384"
+                             || SHA-512(ML-KEM-1024 ciphertext || ephemeral P-384 public key || recipient's public key),
+                      32 bytes)
+    wrap key      = HKDF-SHA-512(shared secret, salt = empty, info = "edcrypt v3 file key wrap", 32 bytes)
+    mac key       = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 header mac", 64 bytes)
+    payload key   = HKDF-SHA-512(file key, salt = empty, info = "edcrypt v3 payload key", 32 bytes)
+
+The ECDH shared secret is the x-coordinate of the shared point, between the ephemeral key
+and the recipient's P-384 key. P-384 public keys are uncompressed points (`0x04` || *x* ||
+*y*) and must lie on the curve. The shared secret is the hybrid form of NIST SP 800-56C (a
+shared secret Z followed by a second shared secret T, then a two-step key derivation with
+HMAC-SHA-512). Because it binds both ciphertexts and both public keys, it stays secret as
+long as either ML-KEM-1024 or ECDH on P-384 holds.
 
 Stanzas carry no recipient identifier. To decrypt, edcrypt tries each stanza with the
 private key until one unwraps. The header MAC then covers every stanza, so stanzas
@@ -241,14 +267,17 @@ file key.
 Keys:
 
 - **Private key file** (`.key`): a version 2 file, encrypted with the key's passphrase,
-  whose plaintext is the ASCII line `edcrypt-mlkem1024-private-key` and a newline,
-  followed by the 64-byte ML-KEM-1024 seed (*d* || *z* in FIPS 203), from which the key
-  pair is derived.
+  whose plaintext is the ASCII line `edcrypt-mlkem1024-p384-private-key` and a newline,
+  followed by the 112-byte private key: the 64-byte ML-KEM-1024 seed (*d* || *z* in
+  FIPS 203), from which the ML-KEM key pair is derived, then the 48-byte P-384 private
+  key (big-endian).
+- **Public key** (1665 bytes): the 1568-byte ML-KEM-1024 encapsulation key, then the
+  97-byte P-384 public key.
 - **Public key file** (`.pub`): text. Lines starting with `#` are comments. The key line
-  is `edcrypt-mlkem1024:` followed by base64url of the 1568-byte ML-KEM-1024
-  encapsulation key and the first 4 bytes of its SHA-512 (a checksum against
-  copy-and-paste damage). Keys that fail FIPS 203's encapsulation key check are
-  rejected. The fingerprint is the first 32 bytes of the public key's SHA-512, in hex.
+  is `edcrypt-mlkem1024-p384:` followed by base64url of the public key and the first 4
+  bytes of its SHA-512 (a checksum against copy-and-paste damage). Keys that fail FIPS
+  203's encapsulation key check, or whose point is not on P-384, are rejected. The
+  fingerprint is the first 32 bytes of the public key's SHA-512, in hex.
 
 ## Payload (versions 2 and 3)
 

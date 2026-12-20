@@ -59,6 +59,21 @@ function assertRejectsWith(promise, pattern) {
   return assert.rejects(promise, err => err instanceof EdcryptError && pattern.test(err.message));
 }
 
+// RFC 5903, section 8.2: a P-384 Diffie-Hellman exchange between private keys i and r.
+const RFC5903 = {
+  i: '099F3C7034D4A2C699884D73A375A67F7624EF7C6B3C0F160647B67414DCE655E35B538041E649EE3FAEF896783AB194',
+  gi: '04' +
+    '667842D7D180AC2CDE6F74F37551F55755C7645C20EF73E31634FE72B4C55EE6DE3AC808ACB4BDB4C88732AEE95F41AA' +
+    '9482ED1FC0EEB9CAFC4984625CCFC23F65032149E0E144ADA024181535A0F38EEB9FCFF3C2C947DAE69B4C634573A81C',
+  gr: '04' +
+    'E558DBEF53EECDE3D3FCCFC1AEA08A89A987475D12FD950D83CFA41732BC509D0D1AC43A0336DEF96FDA41D0774A3571' +
+    'DCFBEC7AACF3196472169E838430367F66EEBE3C6E70C416DD5F0C68759DD1FFF83FA40142209DFF5EAAD96DB9E6386C',
+  girx: '11187331C279962D93D604243FD592CB9D0A926F422E47187521287E7156C5C4D603135569B9E9D09CF5D4A270F59746'
+};
+
+const hex = bytes => Buffer.from(bytes).toString('hex').toUpperCase();
+const unhex = text => Buffer.from(text, 'hex');
+
 // DER encoding of a tag and its contents (definite length).
 function der(tag, contents) {
   const n = contents.length;
@@ -80,21 +95,24 @@ function expandedPrivateKey(dk) {
   });
 }
 
-describe('ML-KEM-1024', () => {
+function withPoint(publicKey, point) {
+  return Buffer.concat([publicKey.subarray(0, keys.MLKEM_PUBLIC_KEY_LEN), point]);
+}
+
+describe('ML-KEM-1024 (the post-quantum half)', () => {
   const vectors = require('./fixtures/ml-kem-1024-acvp-vectors.json');
-  const hex = bytes => Buffer.from(bytes).toString('hex').toUpperCase();
 
   for(const vector of vectors.keyGen) {
     test(`derives the NIST ACVP key generation vector ${vector.tcId} public key from its seed`, () => {
-      const seed = Buffer.from(vector.d + vector.z, 'hex');
+      const privateKey = Buffer.concat([unhex(vector.d + vector.z), unhex(RFC5903.i)]);
 
-      assert.equal(hex(keys.publicKeyFromSeed(seed)), vector.ek);
+      assert.equal(hex(keys.publicKeyFromPrivate(privateKey).subarray(0, keys.MLKEM_PUBLIC_KEY_LEN)), vector.ek);
     });
   }
 
   for(const vector of vectors.decapsulation) {
     test(`matches NIST ACVP decapsulation vector ${vector.tcId} (${vector.reason})`, () => {
-      const sharedSecret = keys.decapsulateWith(expandedPrivateKey(Buffer.from(vector.dk, 'hex')), Buffer.from(vector.c, 'hex'));
+      const sharedSecret = crypto.decapsulate(expandedPrivateKey(unhex(vector.dk)), unhex(vector.c));
 
       assert.equal(hex(sharedSecret), vector.k);
     });
@@ -102,33 +120,104 @@ describe('ML-KEM-1024', () => {
 
   for(const vector of vectors.encapsulationKeyCheck) {
     test(`${vector.valid ? 'accepts' : 'rejects'} NIST ACVP encapsulation key check vector ${vector.tcId} (${vector.reason})`, async () => {
-      const publicKey = Buffer.from(vector.ek, 'hex');
+      const publicKey = Buffer.concat([unhex(vector.ek), unhex(RFC5903.gi)]);
       const encoded = keys.encodePublicKey(publicKey);
 
       if(vector.valid) {
         assert.deepEqual(keys.parsePublicKey(encoded), publicKey);
         assert.deepEqual(await keys.readRecipient(publicKey), publicKey);
       } else {
-        assert.throws(() => keys.parsePublicKey(encoded), /not a valid ML-KEM-1024 public key/);
-        await assertRejectsWith(keys.readRecipient(publicKey), /not a valid ML-KEM-1024 public key/);
+        assert.throws(() => keys.parsePublicKey(encoded), /not a valid edcrypt public key/);
+        await assertRejectsWith(keys.readRecipient(publicKey), /not a valid edcrypt public key/);
       }
     });
   }
+});
 
+describe('ECDH on P-384 (the classical half)', () => {
+  test('matches the RFC 5903 test vector', () => {
+    const ecdh = crypto.createECDH('secp384r1');
+    ecdh.setPrivateKey(unhex(RFC5903.i));
+
+    assert.equal(hex(ecdh.getPublicKey(null, 'uncompressed')), RFC5903.gi);
+    assert.equal(hex(ecdh.computeSecret(unhex(RFC5903.gr))), RFC5903.girx);
+
+    const { publicKey } = keys.generateKeyPair();
+    const privateKey = Buffer.concat([crypto.randomBytes(64), unhex(RFC5903.i)]);
+    assert.equal(hex(keys.publicKeyFromPrivate(privateKey).subarray(keys.MLKEM_PUBLIC_KEY_LEN)), RFC5903.gi);
+    assert.equal(publicKey.length, keys.PUBLIC_KEY_LEN);
+  });
+
+  test('rejects public keys whose point is not an uncompressed point on the curve', async () => {
+    const { publicKey } = keys.generateKeyPair();
+    const point = publicKey.subarray(keys.MLKEM_PUBLIC_KEY_LEN);
+    const offCurve = Buffer.from(point);
+    offCurve[96] ^= 1;
+    const compressed = crypto.ECDH.convertKey(point, 'secp384r1', null, null, 'compressed');
+    // OpenSSL's "hybrid" encoding of the same point, which Node accepts.
+    const hybridEncoded = Buffer.concat([Buffer.from([0x06 | (point[96] & 1)]), point.subarray(1)]);
+
+    for(const bad of [
+      offCurve,
+      Buffer.alloc(97),
+      Buffer.concat([compressed, Buffer.alloc(48)]),
+      Buffer.concat([Buffer.from([0]), point.subarray(1)]),
+      hybridEncoded
+    ]) {
+      assert.throws(() => keys.parsePublicKey(keys.encodePublicKey(withPoint(publicKey, bad))), /not a valid edcrypt public key/);
+      await assertRejectsWith(keys.readRecipient(withPoint(publicKey, bad)), /not a valid edcrypt public key/);
+    }
+  });
+
+  test('stores private keys that start with zero bytes at full length', () => {
+    let pair;
+    for(let i = 0; i < 20000 && !pair; i++) {
+      const candidate = keys.generateKeyPair();
+      if(candidate.privateKey[keys.MLKEM_SEED_LEN] === 0) {
+        pair = candidate;
+      }
+    }
+
+    assert.ok(pair, 'no P-384 private key starting with a zero byte was generated');
+    assert.equal(pair.privateKey.length, keys.PRIVATE_KEY_LEN);
+    assert.deepEqual(keys.publicKeyFromPrivate(pair.privateKey), pair.publicKey);
+  });
+});
+
+describe('hybrid key encapsulation', () => {
   test('shares a secret between encapsulation and decapsulation', () => {
-    const { seed, publicKey } = keys.generateKeyPair();
+    const { privateKey, publicKey } = keys.generateKeyPair();
     const { sharedSecret, ciphertext } = keys.encapsulateTo(publicKey);
 
-    assert.equal(seed.length, 64);
-    assert.equal(publicKey.length, keys.PUBLIC_KEY_LEN);
-    assert.equal(ciphertext.length, keys.CIPHERTEXT_LEN);
+    assert.equal(privateKey.length, 112);
+    assert.equal(publicKey.length, 1665);
+    assert.equal(ciphertext.length, 1665);
     assert.equal(sharedSecret.length, 32);
-    assert.deepEqual(keys.decapsulateWith(keys.privateKeyObject(seed), ciphertext), sharedSecret);
-    assert.notDeepEqual(keys.decapsulateWith(keys.privateKeyObject(keys.generateKeyPair().seed), ciphertext), sharedSecret);
+    assert.deepEqual(keys.decapsulateWith(keys.loadPrivateKey(privateKey), ciphertext), sharedSecret);
+  });
+
+  test('needs both halves of the private key', () => {
+    const alice = keys.generateKeyPair();
+    const bob = keys.generateKeyPair();
+    const { sharedSecret, ciphertext } = keys.encapsulateTo(alice.publicKey);
+    const mlkemOnly = Buffer.concat([alice.privateKey.subarray(0, 64), bob.privateKey.subarray(64)]);
+    const p384Only = Buffer.concat([bob.privateKey.subarray(0, 64), alice.privateKey.subarray(64)]);
+
+    for(const mixed of [mlkemOnly, p384Only]) {
+      assert.notDeepEqual(keys.decapsulateWith(keys.loadPrivateKey(mixed), ciphertext), sharedSecret);
+    }
+  });
+
+  test('rejects a ciphertext whose P-384 point is invalid', () => {
+    const { privateKey, publicKey } = keys.generateKeyPair();
+    const { ciphertext } = keys.encapsulateTo(publicKey);
+    ciphertext[ciphertext.length - 1] ^= 1;
+
+    assert.throws(() => keys.decapsulateWith(keys.loadPrivateKey(privateKey), ciphertext), /Invalid key encapsulation/);
   });
 
   test('rejects public keys of the wrong length', async () => {
-    await assertRejectsWith(keys.readRecipient(Buffer.alloc(1216)), /not a valid ML-KEM-1024 public key/);
+    await assertRejectsWith(keys.readRecipient(Buffer.alloc(1568)), /not a valid edcrypt public key/);
   });
 });
 
@@ -144,8 +233,8 @@ describe('keygen', () => {
     assert.match(pubText, new RegExp(`# fingerprint: ${fingerprint}`));
     assert.equal(keys.fingerprint(keys.parsePublicKey(pubText)), fingerprint);
 
-    const seed = await keys.readPrivateKey(privateKeyFile, 'alice passphrase');
-    assert.deepEqual(keys.publicKeyFromSeed(seed), keys.parsePublicKey(pubText));
+    const privateKey = await keys.readPrivateKey(privateKeyFile, 'alice passphrase');
+    assert.deepEqual(keys.publicKeyFromPrivate(privateKey), keys.parsePublicKey(pubText));
   });
 
   test('protects the private key file', { skip: process.platform === 'win32' }, async () => {
@@ -190,7 +279,7 @@ describe('public key files', () => {
     await makeKey('alice');
     const text = fs.readFileSync(at('alice.pub'), 'utf8');
     const line = text.split('\n').find(l => l.startsWith('edcrypt-'));
-    const i = 'edcrypt-mlkem1024:'.length + 100;
+    const i = 'edcrypt-mlkem1024-p384:'.length + 100;
     const damaged = line.slice(0, i) + (line[i] === 'A' ? 'B' : 'A') + line.slice(i + 1);
 
     assert.throws(() => keys.parsePublicKey(damaged), /checksum mismatch/);
@@ -199,8 +288,8 @@ describe('public key files', () => {
 
   test('reject anything else', () => {
     assert.throws(() => keys.parsePublicKey('hello'), /not an edcrypt public key/);
-    assert.throws(() => keys.parsePublicKey('edcrypt-mlkem1024:abc\nedcrypt-mlkem1024:def'), /not an edcrypt public key/);
-    assert.throws(() => keys.parsePublicKey('edcrypt-mlkem1024:not base64!'), /checksum mismatch/);
+    assert.throws(() => keys.parsePublicKey('edcrypt-mlkem1024-p384:abc\nedcrypt-mlkem1024-p384:def'), /not an edcrypt public key/);
+    assert.throws(() => keys.parsePublicKey('edcrypt-mlkem1024-p384:not base64!'), /checksum mismatch/);
   });
 
   test('can be given as a string instead of a path', async () => {
@@ -238,7 +327,7 @@ describe('v3 format', () => {
 
   test('has the documented layout', () => {
     assert.equal(v3.FIXED_LEN, 9);
-    assert.equal(v3.STANZA_LEN, 1568 + 48);
+    assert.equal(v3.STANZA_LEN, 1568 + 97 + 48);
     assert.equal(v3.MAC_LEN, 64);
   });
 
@@ -248,6 +337,63 @@ describe('v3 format', () => {
 
     const output = await decrypt({ file: encrypted, key: at('v3-key.key'), passphrase: FIXTURE_PASSWORD });
     assert.deepEqual(fs.readFileSync(output), fs.readFileSync(path.join(FIXTURES, 'v3-hello.txt')));
+  });
+
+  // Decrypts the fixture using only the description in README.md and Node's primitives.
+  test('matches the format documented in the README', async () => {
+    const privateKey = await keys.readPrivateKey(path.join(FIXTURES, 'v3-key.key'), FIXTURE_PASSWORD);
+    const file = fs.readFileSync(path.join(FIXTURES, 'v3-hello.txt.enc'));
+    const hkdf = (ikm, info, length) => Buffer.from(crypto.hkdfSync('sha512', ikm, Buffer.alloc(0), info, length));
+    const sha512 = data => crypto.createHash('sha512').update(data).digest();
+
+    const mlkem = crypto.createPrivateKey({ key: privateKey.subarray(0, 64), format: 'raw-seed', asymmetricKeyType: 'ml-kem-1024' });
+    const ecdh = crypto.createECDH('secp384r1');
+    ecdh.setPrivateKey(privateKey.subarray(64, 112));
+    const publicKey = Buffer.concat([
+      crypto.createPublicKey(mlkem).export({ format: 'raw-public' }),
+      ecdh.getPublicKey(null, 'uncompressed')
+    ]);
+
+    assert.equal(file.subarray(0, 7).toString('ascii'), 'edcrypt');
+    assert.deepEqual([file[7], file[8]], [3, 1]);
+
+    const stanza = file.subarray(9, 9 + 1713);
+    const kemCiphertext = stanza.subarray(0, 1665);
+    const sharedSecret = hkdf(
+      Buffer.concat([crypto.decapsulate(mlkem, stanza.subarray(0, 1568)), ecdh.computeSecret(stanza.subarray(1568, 1665))]),
+      Buffer.concat([Buffer.from('edcrypt ML-KEM-1024 + P-384'), sha512(Buffer.concat([kemCiphertext, publicKey]))]),
+      32
+    );
+
+    const unwrap = crypto.createDecipheriv('aes-256-gcm', hkdf(sharedSecret, 'edcrypt v3 file key wrap', 32), Buffer.alloc(12));
+    unwrap.setAuthTag(stanza.subarray(1665 + 32));
+    const fileKey = Buffer.concat([unwrap.update(stanza.subarray(1665, 1665 + 32)), unwrap.final()]);
+
+    const mac = crypto.createHmac('sha512', hkdf(fileKey, 'edcrypt v3 header mac', 64)).update(file.subarray(0, 9 + 1713)).digest();
+    assert.deepEqual(file.subarray(9 + 1713, 73 + 1713), mac);
+
+    const payload = file.subarray(73 + 1713);
+    const nonce = Buffer.concat([Buffer.alloc(11), Buffer.from([1])]); // chunk 0, the last chunk
+    const open = crypto.createDecipheriv('aes-256-gcm', hkdf(fileKey, 'edcrypt v3 payload key', 32), nonce);
+    open.setAuthTag(payload.subarray(-16));
+    const plaintext = Buffer.concat([open.update(payload.subarray(0, -16)), open.final()]);
+
+    assert.deepEqual(plaintext, fs.readFileSync(path.join(FIXTURES, 'v3-hello.txt')));
+  });
+
+  test('cannot be decrypted with a key that has only one matching half', async () => {
+    const encrypted = await sealedTo('needs both halves', ['alice']);
+    const alice = await keys.readPrivateKey(at('alice.key'), 'alice passphrase');
+    const bob = await keys.readPrivateKey(at('bob.key'), 'bob passphrase');
+
+    for(const [name, mixed] of [
+      ['mlkem-only', Buffer.concat([alice.subarray(0, 64), bob.subarray(64)])],
+      ['p384-only', Buffer.concat([bob.subarray(0, 64), alice.subarray(64)])]
+    ]) {
+      fs.writeFileSync(at(`${name}.key`), await keys.sealPrivateKey(mixed, 'mixed', FAST_KDF));
+      await assertRejectsWith(decrypt({ file: encrypted, key: at(`${name}.key`), passphrase: 'mixed' }), /not encrypted to this key/);
+    }
+    assert.equal(fs.existsSync(at('plain.bin')), false);
   });
 
   test('can be decrypted by every recipient and nobody else', async () => {
@@ -286,8 +432,16 @@ describe('v3 format', () => {
     const mac = n => v3.FIXED_LEN + n * v3.STANZA_LEN;
 
     const cases = [
-      ['a flipped KEM ciphertext byte', ['alice'], b => { b[stanza + 10] ^= 1; }, /not encrypted to this key/],
-      ['a flipped last KEM ciphertext byte', ['alice'], b => { b[stanza + keys.CIPHERTEXT_LEN - 1] ^= 1; }, /not encrypted to this key/],
+      ['a flipped ML-KEM ciphertext byte', ['alice'], b => { b[stanza + 10] ^= 1; }, /not encrypted to this key/],
+      ['a flipped last ML-KEM ciphertext byte', ['alice'], b => { b[stanza + keys.MLKEM_CIPHERTEXT_LEN - 1] ^= 1; }, /not encrypted to this key/],
+      ['a P-384 ephemeral key moved off the curve', ['alice'], b => { b[stanza + keys.CIPHERTEXT_LEN - 1] ^= 1; }, /not encrypted to this key/],
+      ['a P-384 ephemeral key in another encoding', ['alice'], b => {
+        const prefix = stanza + keys.MLKEM_CIPHERTEXT_LEN;
+        b[prefix] = 0x06 | (b[prefix + 96] & 1);
+      }, /not encrypted to this key/],
+      ['a P-384 ephemeral key replaced by another valid point', ['alice'], b => {
+        unhex(RFC5903.gr).copy(b, stanza + keys.MLKEM_CIPHERTEXT_LEN);
+      }, /not encrypted to this key/],
       ['a flipped wrapped file key byte', ['alice'], b => { b[stanza + keys.CIPHERTEXT_LEN + 5] ^= 1; }, /not encrypted to this key/],
       ['a flipped wrapped file key tag byte', ['alice'], b => { b[stanza + v3.STANZA_LEN - 1] ^= 1; }, /not encrypted to this key/],
       ['a flipped header MAC byte', ['alice'], b => { b[mac(1) + 3] ^= 1; }, /header is corrupted/],

@@ -48,8 +48,8 @@ Public-key (post-quantum) encryption:
                   encrypt to several people; any of them can decrypt
   --key <key>     decrypt with your private key
 
-  Keys use ML-KEM-1024 (NIST FIPS 203), the post-quantum key-establishment
-  algorithm in NSA's CNSA 2.0 suite.
+  Keys combine ML-KEM-1024 (NIST FIPS 203, post-quantum; NSA's CNSA 2.0) with
+  ECDH on P-384 (classical; NSA's CNSA 1.0), so an attacker has to break both.
 
 Options:
   --legacy        use the original edcrypt 0.1.x format (AES-256-CBC with an
