@@ -93,7 +93,7 @@ A failure before any file was processed:
 |---|---|---|
 | 0 | | Done. |
 | 2 | `USAGE` | Fix the command (`edcrypt --help`). |
-| 3 | `NO_HUMAN` | No dialog could be shown (no display, a remote session, Windows). The message ends with the command for the user to run in their own terminal: give it to them. Do not work around it. |
+| 3 | `NO_HUMAN` | No dialog could be shown (no display, or a remote session such as SSH). The message ends with the command for the user to run in their own terminal: give it to them. Do not work around it. |
 | 4 | `CANCELLED` | The person cancelled or did not answer in time. Do not retry; ask the user what they want. |
 | 5 | `WRONG_PASSWORD`, `WRONG_KEY` | Tell the user. Retry only if they ask; never guess passwords. |
 | 1 | `OUTPUT_EXISTS` | The output file exists. Ask before using `--force`, or use `-o`. |

@@ -26,6 +26,7 @@ const {
 const { exitCodeFor } = require('../lib/errors');
 const { readPassword } = require('../lib/prompt');
 const { askHuman, closeDialogsSync } = require('../lib/askpass');
+const { shellQuote } = require('../lib/shell');
 const { version } = require('../package.json');
 
 const USAGE = `Usage: edcrypt e <file>... [--to <name>.pub ...] [-o <output>] [--force]
@@ -117,10 +118,6 @@ function errorInfo(err) {
     : { code: 'ERROR', message: err.message };
 }
 
-function shellQuote(arg) {
-  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
 function parseCli(argv) {
   try {
     return parseArgs({
@@ -191,7 +188,7 @@ async function getSecret(cli, { label, confirm = false, dialog }) {
       throw new EdcryptError(`${label}s do not match`, 'PASSWORD_MISMATCH');
     }
   } else {
-    const rerun = ['edcrypt', ...cli.argv.filter(arg => arg !== '--json')].map(shellQuote).join(' ');
+    const rerun = ['edcrypt', ...cli.argv.filter(arg => arg !== '--json')].map(arg => shellQuote(arg)).join(' ');
     const fallback = `A person can run this in their own terminal instead:\n  ${rerun}`;
 
     secret = await askHuman({ message: dialog.message, button: confirm ? 'Next' : dialog.button, fallback });

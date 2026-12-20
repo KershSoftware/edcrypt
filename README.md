@@ -157,10 +157,12 @@ transcript. If you did not expect the dialog, click Cancel. The dialog closes af
 minutes without an answer.
 
 - **macOS:** the system dialog (`osascript`), built in.
+- **Windows:** a dialog shown by Windows PowerShell, built into Windows 10 and 11
+  (or by PowerShell 7, `pwsh`, if Windows PowerShell is missing).
 - **Linux and other Unix desktops:** `zenity` or `kdialog`, if one is installed and a
   display is available.
-- **Windows, or no display (for example over SSH):** no dialog. edcrypt exits with status 3
-  and prints the command for you to run in your own terminal.
+- **No display (for example over SSH):** no dialog. edcrypt exits with status 3 and
+  prints the command for you to run in your own terminal.
 
 Encrypting with `--to` needs no password, so an agent can do it without asking you.
 
@@ -170,8 +172,8 @@ The dialog keeps the password out of the agent's hands and makes you approve eac
 It cannot protect against an agent, or anything else, that runs with your full
 permissions and sets out to attack you: such a program could, for example, show a fake
 dialog of its own. Only type a password into a dialog you expected, for files you meant
-to open. Decrypted files are written readable by you only (mode 600), and edcrypt does
-not print their contents.
+to open. On macOS and Linux, decrypted files are written readable by you only (mode
+600). edcrypt never prints their contents.
 
 ### For agents and scripts: JSON and exit status
 
@@ -200,8 +202,8 @@ With several files, the exit status is that of the first file that failed.
 
 - `EDCRYPT_ASKPASS=<program>`: ask with this program instead of the built-in dialog, as
   with `SSH_ASKPASS`. It is run with the message as its only argument, prints the
-  password on stdout and exits 0, or exits non-zero if the person cancels. Use it on
-  Windows, or to use your own password prompt.
+  password on stdout and exits 0, or exits non-zero if the person cancels. Use it for
+  a password prompt of your own, or a desktop where no built-in dialog works.
 - `EDCRYPT_NO_DIALOG=1`: never show a dialog; without a terminal, exit with status 3.
 
 ### Agent skill
