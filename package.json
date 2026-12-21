@@ -33,7 +33,7 @@
     "CHANGELOG.md"
   ],
   "bin": {
-    "edcrypt": "./bin/edcrypt"
+    "edcrypt": "bin/edcrypt"
   },
   "scripts": {
     "test": "node --test"
