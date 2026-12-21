@@ -421,7 +421,7 @@ test('rejects bad command lines with status 2, before doing anything', () => {
   const cases = [
     [['e', 'note.txt', '--legasy'], /Unknown option '--legasy'/],
     [['x', 'note.txt'], /Unknown command 'x'; use e, d, info, upgrade or keygen/],
-    [[], /Command required/],
+    [['--force'], /Command required/],
     [['e'], /File name required/],
     [['e', 'note.txt', '--password-stdin', '--to', 'alice.pub'], /No password is used with --to/],
     [['e', 'note.txt', '--to', 'alice.pub', '--legacy'], /--legacy cannot be combined with --to/],
@@ -448,16 +448,26 @@ test('rejects bad command lines with status 2, before doing anything', () => {
 });
 
 test('prints help and version', () => {
+  const { version } = require('../package.json');
   const help = edcrypt(['--help']);
   assert.equal(help.status, 0);
+  assert.match(help.stdout, new RegExp(`^edcrypt ${version.replace(/\./g, '\\.')}: encrypt and decrypt files`));
   assert.match(help.stdout, /--legacy/);
   for(const line of help.stdout.split('\n')) {
     assert.ok(line.length <= 80, `help line too long: ${line}`);
   }
 
-  const version = edcrypt(['--version']);
-  assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), require('../package.json').version);
+  for(const args of [[], ['help'], ['-h']]) {
+    const same = edcrypt(args);
+    assert.equal(same.status, 0, args.join(' '));
+    assert.equal(same.stdout, help.stdout, args.join(' '));
+  }
+
+  for(const args of [['--version'], ['-v']]) {
+    const shown = edcrypt(args);
+    assert.equal(shown.status, 0);
+    assert.equal(shown.stdout.trim(), version);
+  }
 });
 
 test('keygen, encrypt to the public key, decrypt with the private key', () => {

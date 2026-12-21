@@ -29,6 +29,9 @@ from Node's built-in `crypto` module (OpenSSL).
 
 # Usage
 
+Run `edcrypt` on its own, or `edcrypt --help`, for a summary of the commands and
+options, and `edcrypt -v` for the version.
+
 ## With a password
 
     $ edcrypt e file_name.txt

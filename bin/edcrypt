@@ -29,7 +29,9 @@ const { askHuman, closeDialogsSync } = require('../lib/askpass');
 const { shellQuote } = require('../lib/shell');
 const { version } = require('../package.json');
 
-const USAGE = `Usage: edcrypt e <file>... [--to <name>.pub ...] [-o <output>] [--force]
+const USAGE = `edcrypt ${version}: encrypt and decrypt files with a password or public keys
+
+Usage: edcrypt e <file>... [--to <name>.pub ...] [-o <output>] [--force]
        edcrypt d <file>.enc... [--key <name>.key] [-o <output>] [--force]
        edcrypt info <file>...
        edcrypt upgrade <file>.enc...
@@ -489,7 +491,8 @@ async function main(cli) {
   const { values, positionals } = parseCli(cli.argv);
   cli.values = values;
 
-  if(values.help) {
+  // `edcrypt` alone, or `edcrypt help`, shows the help.
+  if(values.help || !cli.argv.length || positionals[0] === 'help') {
     console.log(USAGE);
     return null;
   }

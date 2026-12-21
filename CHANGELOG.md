@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (2026-12-20)
+## 1.0.0 (2026-12-21)
 
 A rewrite. Files encrypted by 0.1.x can still be read, but the command line has changed.
 See [Upgrading from edcrypt 0.1.x](README.md#upgrading-from-edcrypt-01x).
